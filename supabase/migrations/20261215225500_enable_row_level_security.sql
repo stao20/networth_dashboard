@@ -1,9 +1,7 @@
 -- One signed-in user can read and write only their own financial and health rows.
--- The signed-in id is the Google subject already stored on users.id. It comes
--- from the request JWT `sub` when present, otherwise from the x-app-user-id
--- header the Streamlit server sets for that visitor.
--- The service-role key bypasses row-level security, which is how this server
--- has always connected. Application queries still filter by that same user id.
+-- The id is the Google subject stored on users.id, taken only from the
+-- signed JWT `sub` claim. Unsigned request headers are ignored.
+-- User requests use role `authenticated`, so row-level security applies.
 
 CREATE OR REPLACE FUNCTION public.app_current_user_id()
 RETURNS text
@@ -13,31 +11,18 @@ SET search_path = ''
 AS $$
 DECLARE
   subject text;
-  header_json text;
 BEGIN
   BEGIN
     subject := nullif(auth.jwt() ->> 'sub', '');
   EXCEPTION WHEN OTHERS THEN
     subject := NULL;
   END;
-  IF subject IS NOT NULL THEN
-    RETURN subject;
-  END IF;
-
-  header_json := nullif(pg_catalog.current_setting('request.headers', true), '');
-  IF header_json IS NULL THEN
-    RETURN NULL;
-  END IF;
-  BEGIN
-    RETURN nullif(header_json::pg_catalog.json ->> 'x-app-user-id', '');
-  EXCEPTION WHEN OTHERS THEN
-    RETURN NULL;
-  END;
+  RETURN subject;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.app_current_user_id() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.app_current_user_id() TO anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.app_current_user_id() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.app_current_user_id() TO authenticated;
 
 -- Tables that store user_id directly.
 DO $$
@@ -58,7 +43,7 @@ BEGIN
     EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', tbl);
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_owner', tbl);
     EXECUTE format(
-      'CREATE POLICY %I ON public.%I FOR ALL TO anon, authenticated '
+      'CREATE POLICY %I ON public.%I FOR ALL TO authenticated '
       'USING (user_id = (SELECT public.app_current_user_id())) '
       'WITH CHECK (user_id = (SELECT public.app_current_user_id()))',
       tbl || '_owner',
@@ -72,7 +57,7 @@ ALTER TABLE public.users FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS users_owner ON public.users;
 CREATE POLICY users_owner ON public.users
   FOR ALL
-  TO anon, authenticated
+  TO authenticated
   USING (id = (SELECT public.app_current_user_id()))
   WITH CHECK (id = (SELECT public.app_current_user_id()));
 
@@ -81,7 +66,7 @@ ALTER TABLE public.account_values FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS account_values_owner ON public.account_values;
 CREATE POLICY account_values_owner ON public.account_values
   FOR ALL
-  TO anon, authenticated
+  TO authenticated
   USING (
     EXISTS (
       SELECT 1
@@ -115,7 +100,7 @@ BEGIN
     EXECUTE $policy$
       CREATE POLICY simulation_reports_owner ON public.simulation_reports
         FOR ALL
-        TO anon, authenticated
+        TO authenticated
         USING (user_id = (SELECT public.app_current_user_id()))
         WITH CHECK (user_id = (SELECT public.app_current_user_id()))
     $policy$;
@@ -186,3 +171,29 @@ BEGIN
     RETURN new_id;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.complete_and_start_next_plan(text, uuid, numeric, numeric, date) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.complete_and_start_next_plan(text, uuid, numeric, numeric, date) TO authenticated;
+
+REVOKE ALL ON TABLE
+  public.users,
+  public.categories,
+  public.accounts,
+  public.account_values,
+  public.weight_plans,
+  public.weight_entries,
+  public.food_entries,
+  public.exercise_entries,
+  public.earned_badges
+FROM anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  public.users,
+  public.categories,
+  public.accounts,
+  public.account_values,
+  public.weight_plans,
+  public.weight_entries,
+  public.food_entries,
+  public.exercise_entries,
+  public.earned_badges
+TO authenticated;

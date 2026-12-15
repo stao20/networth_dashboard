@@ -4,6 +4,7 @@ Spec: docs/superpowers/specs/2026-05-15-weight-loss-tracker-design.md
 """
 from __future__ import annotations
 
+import html
 from datetime import date, timedelta
 
 import pandas as pd
@@ -666,7 +667,10 @@ with tab_today:
                             image_cache[product.image_url] = None
                     if image_cache[product.image_url]:
                         cols[0].image(image_cache[product.image_url], width=80)
-                cols[1].markdown(f"**{product.name}**")
+                cols[1].markdown(
+                    f"**{html.escape(product.name, quote=True)}**",
+                    unsafe_allow_html=True,
+                )
                 per_100g = (
                     f"{product.kcal_per_100g or '?'} kcal · "
                     f"P {product.protein_per_100g or '?'} · "
@@ -1002,13 +1006,14 @@ with tab_rewards:
             cols = st.columns(6)
             for col, row in zip(cols, earned_list[chunk_start:chunk_start + 6]):
                 meta = BADGES.get(row["badge_key"], {})
+                badge_name = html.escape(str(meta.get("name", row["badge_key"])), quote=True)
+                earned_on = html.escape(str(row["earned_on"]), quote=True)
                 col.markdown(
                     "<div style='text-align:center'>"
                     f"<div style='font-size:36px'>{meta.get('emoji', '🏅')}</div>"
-                    f"<div style='font-weight:600'>"
-                    f"{meta.get('name', row['badge_key'])}</div>"
+                    f"<div style='font-weight:600'>{badge_name}</div>"
                     f"<div style='color:#666'>"
-                    f"{row['earned_on']} · +{row['points']} pts</div>"
+                    f"{earned_on} · +{row['points']} pts</div>"
                     "</div>",
                     unsafe_allow_html=True,
                 )
@@ -1025,7 +1030,7 @@ with tab_rewards:
                 col.markdown(
                     "<div style='text-align:center; opacity:0.55'>"
                     "<div style='font-size:36px'>🔒</div>"
-                    f"<div style='font-weight:600'>{info['name']}</div>"
+                    f"<div style='font-weight:600'>{html.escape(str(info['name']), quote=True)}</div>"
                     f"<div style='color:#666'>+{info['points']} pts</div>"
                     "</div>",
                     unsafe_allow_html=True,

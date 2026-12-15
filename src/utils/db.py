@@ -1,10 +1,14 @@
 from abc import ABC, abstractmethod
+import base64
 import contextvars
 from datetime import date
 import functools
+import hashlib
+import hmac
 import inspect
 import logging
 import os
+import time
 import streamlit as st
 
 import pandas as pd
@@ -13,20 +17,79 @@ import json
 from httpx import Auth
 from supabase import create_client
 
-# Sent on each Supabase request so row-level security can see the signed-in user.
-# The value is the Google user id already stored in users.id. It is set per call
-# from a context variable so one shared client cannot mix two visitors.
-_USER_HEADER = "x-app-user-id"
+# Google subject for the signed-in visitor. Set per call so one shared client
+# cannot mix two visitors. Requests send a JWT signed with the project secret,
+# never an unsigned user header.
 _current_user_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "networth_user_id", default=None
 )
+_USER_JWT_TTL_S = 60 * 60
 
 
-class _AppUserHeader(Auth):
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _jwt_payload(token: str) -> dict:
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(part))
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def jwt_role(token: str) -> str | None:
+    role = _jwt_payload(token).get("role")
+    return role if isinstance(role, str) else None
+
+
+def mint_user_jwt(user_id: str, secret: str, *, now: int | None = None) -> str:
+    """HS256 login token whose `sub` is this visitor's Google subject."""
+    if not user_id:
+        raise ValueError("user_id is required")
+    if not secret:
+        raise ValueError("supabase.jwt_secret is required to sign the login token.")
+    issued = int(time.time() if now is None else now)
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "aud": "authenticated",
+        "role": "authenticated",
+        "iss": "supabase",
+        "sub": str(user_id),
+        "iat": issued,
+        "exp": issued + _USER_JWT_TTL_S,
+    }
+    signing_input = ".".join(
+        _b64url(json.dumps(part, separators=(",", ":")).encode())
+        for part in (header, payload)
+    )
+    signature = hmac.new(secret.encode(), signing_input.encode(), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64url(signature)}"
+
+
+def anon_api_key(section) -> str:
+    """API key for the gateway. User requests must not use the service-role key."""
+    key = section["anon_key"] if "anon_key" in section else section["key"]
+    if jwt_role(key) == "service_role":
+        raise ValueError(
+            "Supabase user requests need the anon key in supabase.anon_key. "
+            "The service-role key cannot be used for those requests."
+        )
+    return key
+
+
+class _UserJwtAuth(Auth):
+    def __init__(self, jwt_secret: str):
+        self._jwt_secret = jwt_secret
+
     def auth_flow(self, request):
         user_id = _current_user_id.get()
-        if user_id:
-            request.headers[_USER_HEADER] = user_id
+        if not user_id:
+            raise ValueError("user_id is required")
+        token = mint_user_jwt(user_id, self._jwt_secret)
+        request.headers["Authorization"] = f"Bearer {token}"
         yield request
 
 
@@ -121,12 +184,19 @@ class SQLiteHandler(DatabaseHandler):
 class SupabaseHandler(DatabaseHandler):
     def __init__(self):
         """Initialize Supabase client"""
-        supabase_url = st.secrets["supabase"]["url"]
-        supabase_key = st.secrets["supabase"]["key"]
+        section = st.secrets["supabase"]
+        supabase_url = section["url"]
+        jwt_secret = section["jwt_secret"]
+        if not jwt_secret:
+            raise ValueError("supabase.jwt_secret is required to sign the login token.")
+        supabase_key = anon_api_key(section)
         self.supabase = create_client(supabase_url, supabase_key)
         session = getattr(self.supabase.postgrest, "session", None)
         if session is not None:
-            session.auth = _AppUserHeader()
+            # The project key must not be the bearer token, or a service-role
+            # key would skip row-level security.
+            session.headers.pop("Authorization", None)
+            session.auth = _UserJwtAuth(jwt_secret)
 
     @_scoped
     def get_or_create_user(self, google_id: str, email: str, name: str) -> dict:
