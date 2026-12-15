@@ -108,43 +108,46 @@ def fetch_product_image(url: Optional[str]) -> Optional[bytes]:
     current = allowed_product_image_url(url)
     if current is None:
         return None
-    for _ in range(_MAX_IMAGE_REDIRECTS + 1):
-        try:
+    try:
+        for _ in range(_MAX_IMAGE_REDIRECTS + 1):
             resp = requests.get(
                 current,
                 timeout=_TIMEOUT_S,
                 allow_redirects=False,
                 stream=True,
             )
-        except Exception:
-            logger.warning("Product image lookup failed", exc_info=True)
-            return None
-        try:
-            if resp.status_code in (301, 302, 303, 307, 308):
-                current = allowed_product_image_url(
-                    urljoin(current, resp.headers.get("Location", ""))
-                )
-                if current is None:
-                    return None
-                continue
-            if resp.status_code != 200:
-                return None
-            content_type = resp.headers.get("Content-Type") or ""
-            chunks = []
-            total = 0
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
+            try:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    current = allowed_product_image_url(
+                        urljoin(current, resp.headers.get("Location", ""))
+                    )
+                    if current is None:
+                        return None
                     continue
-                total += len(chunk)
-                if total > _MAX_IMAGE_BYTES:
+                if resp.status_code != 200:
                     return None
-                chunks.append(chunk)
-            data = b"".join(chunks)
-        finally:
-            resp.close()
-        if not _looks_like_image(data, content_type):
-            return None
-        return data
+                content_type = resp.headers.get("Content-Type") or ""
+                chunks = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > _MAX_IMAGE_BYTES:
+                        return None
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    logger.warning("Product image close failed", exc_info=True)
+            if not _looks_like_image(data, content_type):
+                return None
+            return data
+    except Exception:
+        logger.warning("Product image lookup failed", exc_info=True)
+        return None
     return None
 
 

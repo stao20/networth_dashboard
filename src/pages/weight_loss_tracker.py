@@ -658,7 +658,12 @@ with tab_today:
                 if product.image_url:
                     image_cache = st.session_state.setdefault("off_image_cache", {})
                     if product.image_url not in image_cache:
-                        image_cache[product.image_url] = fetch_product_image(product.image_url)
+                        try:
+                            image_cache[product.image_url] = fetch_product_image(
+                                product.image_url
+                            )
+                        except Exception:
+                            image_cache[product.image_url] = None
                     if image_cache[product.image_url]:
                         cols[0].image(image_cache[product.image_url], width=80)
                 cols[1].markdown(f"**{product.name}**")

@@ -50,6 +50,17 @@ def test_fetch_product_image_rejects_private_and_redirects(mocker):
     assert get.call_args.kwargs["allow_redirects"] is False
 
 
+def test_fetch_product_image_swallows_read_errors(mocker):
+    broken = mocker.MagicMock(status_code=200)
+    broken.headers = {"Content-Type": "image/jpeg"}
+    broken.iter_content.side_effect = OSError("connection dropped")
+    mocker.patch("utils.food_lookup.requests.get", return_value=broken)
+
+    image_url = "https://images.openfoodfacts.org/images/products/1/front.jpg"
+    assert food_lookup.fetch_product_image(image_url) is None
+    broken.close.assert_called_once()
+
+
 def test_fetch_product_image_returns_allowlisted_bytes(mocker):
     body = b"\xff\xd8\xff" + b"jpeg-bytes"
     ok = mocker.MagicMock(status_code=200)
