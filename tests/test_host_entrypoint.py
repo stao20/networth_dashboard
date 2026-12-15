@@ -68,7 +68,8 @@ def test_upstream_origin_matches_loopback_host():
     }
     headers = dict(_forward_headers(scope))
     assert headers["Origin"] == "http://127.0.0.1:8501"
-    assert headers["Host"] == "127.0.0.1:8501"
+    assert "Host" not in headers
+    assert "host" not in headers
     assert headers["cookie"] == "session=1"
 
 
@@ -80,13 +81,43 @@ def test_websocket_subprotocol_defaults_to_streamlit():
 
 
 def test_materialize_secrets_writes_existing_field_names(tmp_path):
-    wrote = materialize_secrets(
-        tmp_path,
+    root = tmp_path / "app"
+    root.mkdir()
+    path = materialize_secrets(
+        root,
         {"SUPABASE_URL": "https://example.supabase.co", "SUPABASE_JWT_SECRET": "s3cret"},
     )
-    assert wrote
-    text = (tmp_path / ".streamlit" / "secrets.toml").read_text()
+    assert path == root / ".streamlit" / "secrets.toml"
+    text = path.read_text()
     assert "[supabase]" in text
     assert 'url = "https://example.supabase.co"' in text
     assert 'jwt_secret = "s3cret"' in text
-    assert not materialize_secrets(tmp_path, {"SUPABASE_URL": "other"})
+    assert materialize_secrets(root, {"SUPABASE_URL": "other"}) is None
+
+
+def test_cookie_secret_is_stable_across_instances(tmp_path):
+    env = {
+        "STREAMLIT_AUTH_CLIENT_ID": "client",
+        "STREAMLIT_AUTH_CLIENT_SECRET": "client-secret",
+    }
+    first = materialize_secrets(tmp_path / "a", env, fallback_dir=tmp_path / "fa")
+    second = materialize_secrets(tmp_path / "b", env, fallback_dir=tmp_path / "fb")
+    assert first is not None and second is not None
+    assert "cookie_secret" in first.read_text()
+    assert first.read_text() == second.read_text()
+
+
+def test_secrets_use_fallback_dir_when_project_dir_is_not_writable(tmp_path):
+    root = tmp_path / "app"
+    locked = root / ".streamlit"
+    locked.mkdir(parents=True)
+    locked.chmod(0o555)
+    fallback = tmp_path / "fallback"
+    path = materialize_secrets(
+        root,
+        {"SUPABASE_URL": "https://example.supabase.co"},
+        fallback_dir=fallback,
+    )
+    assert path is not None
+    assert path.is_relative_to(fallback)
+    assert "[supabase]" in path.read_text()

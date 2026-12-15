@@ -8,11 +8,13 @@ local Streamlit server.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import os
-import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Mapping
@@ -58,25 +60,25 @@ def ensure_streamlit() -> None:
         if _process is not None and _process.poll() is None:
             pass
         else:
-            materialize_secrets(ROOT, os.environ)
-            _process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "streamlit",
-                    "run",
-                    str(SCRIPT),
-                    "--server.address",
-                    _HOST,
-                    "--server.port",
-                    str(_PORT),
-                    "--server.headless",
-                    "true",
-                    "--browser.gatherUsageStats",
-                    "false",
-                ],
-                cwd=str(ROOT),
-            )
+            command = [
+                sys.executable,
+                "-m",
+                "streamlit",
+                "run",
+                str(SCRIPT),
+                "--server.address",
+                _HOST,
+                "--server.port",
+                str(_PORT),
+                "--server.headless",
+                "true",
+                "--browser.gatherUsageStats",
+                "false",
+            ]
+            secrets_path = materialize_secrets(ROOT, os.environ)
+            if secrets_path is not None:
+                command.extend(["--secrets.files", str(secrets_path)])
+            _process = subprocess.Popen(command, cwd=str(ROOT))
     limit = time.time() + _START_TIMEOUT_S
     while time.time() < limit:
         if _port_open():
@@ -107,7 +109,8 @@ def _forward_headers(scope) -> list[tuple[str, str]]:
         headers.append((key.decode("latin1"), value.decode("latin1")))
     # The browser Origin is the public site. Streamlit compares it with Host,
     # which on this hop is the loopback server, so send a matching loopback origin.
-    headers.append(("Host", f"{_HOST}:{_PORT}"))
+    # Do not set Host. httpx and websockets already send the loopback host,
+    # and a second Host header makes the websocket handshake fail.
     headers.append(("Origin", f"http://{_HOST}:{_PORT}"))
     return headers
 
@@ -157,15 +160,54 @@ def _toml_string(value: str) -> str:
     return f'"{escaped}"'
 
 
-def materialize_secrets(root: Path, env: Mapping[str, str]) -> bool:
-    """Write .streamlit/secrets.toml from host env when the file is absent.
+def _stable_cookie_secret(env: Mapping[str, str]) -> str | None:
+    """Same cookie secret on every instance that shares the Google or Supabase secret."""
+    explicit = env.get("STREAMLIT_AUTH_COOKIE_SECRET")
+    if explicit:
+        return explicit
+    material = env.get("STREAMLIT_AUTH_CLIENT_SECRET") or env.get("SUPABASE_JWT_SECRET")
+    if not material:
+        return None
+    return hmac.new(
+        material.encode(),
+        b"networth-streamlit-cookie-v1",
+        hashlib.sha256,
+    ).hexdigest()
 
-    Does nothing if a secrets file is already present. Returns whether a file
-    was written. Values are not logged.
+
+def _secrets_write_path(root: Path, fallback_dir: Path | None = None) -> Path | None:
+    """Where to put secrets.toml. None when the project file is already present."""
+    project = root / ".streamlit" / "secrets.toml"
+    if project.is_file():
+        return None
+    project_dir = root / ".streamlit"
+    try:
+        project_dir.mkdir(parents=True, exist_ok=True)
+        probe = project_dir / ".write-probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return project
+    except OSError:
+        dest_dir = (fallback_dir or Path(tempfile.gettempdir())) / "networth-streamlit"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        return dest_dir / "secrets.toml"
+
+
+def materialize_secrets(
+    root: Path,
+    env: Mapping[str, str],
+    *,
+    fallback_dir: Path | None = None,
+) -> Path | None:
+    """Write secrets.toml from host env when the project file is absent.
+
+    Returns the file Streamlit should load, or None to keep Streamlit's default
+    search. The project directory is used when it is writable; otherwise a temp
+    directory is used. Values are not logged.
     """
-    path = root / ".streamlit" / "secrets.toml"
-    if path.exists():
-        return False
+    path = _secrets_write_path(root, fallback_dir)
+    if path is None:
+        return None
     sections: dict[str, dict[str, str]] = {}
     for (section, key), env_name in _SECRET_ENV.items():
         value = env.get(env_name)
@@ -174,9 +216,11 @@ def materialize_secrets(root: Path, env: Mapping[str, str]) -> bool:
         sections.setdefault(section, {})[key] = value
     auth = sections.get("auth")
     if auth is not None and "cookie_secret" not in auth:
-        auth["cookie_secret"] = secrets.token_hex(32)
+        cookie_secret = _stable_cookie_secret(env)
+        if cookie_secret:
+            auth["cookie_secret"] = cookie_secret
     if not sections:
-        return False
+        return None
     lines: list[str] = []
     for section, values in sections.items():
         lines.append(f"[{section}]")
@@ -188,7 +232,7 @@ def materialize_secrets(root: Path, env: Mapping[str, str]) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines), encoding="utf-8")
     os.chmod(path, 0o600)
-    return True
+    return path
 
 
 async def _lifespan(receive, send) -> None:
