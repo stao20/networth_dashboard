@@ -8,11 +8,14 @@ local Streamlit server.
 from __future__ import annotations
 
 import asyncio
+import os
+import secrets
 import socket
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import httpx
@@ -55,6 +58,7 @@ def ensure_streamlit() -> None:
         if _process is not None and _process.poll() is None:
             pass
         else:
+            materialize_secrets(ROOT, os.environ)
             _process = subprocess.Popen(
                 [
                     sys.executable,
@@ -95,10 +99,96 @@ def _upstream_url(scope, scheme: str) -> str:
 def _forward_headers(scope) -> list[tuple[str, str]]:
     headers = []
     for key, value in scope.get("headers") or []:
-        if key.lower() in _HOP_BY_HOP or key.lower().startswith(b"sec-websocket"):
+        lower = key.lower()
+        if lower in _HOP_BY_HOP or lower in (b"origin", b"host"):
+            continue
+        if lower.startswith(b"sec-websocket"):
             continue
         headers.append((key.decode("latin1"), value.decode("latin1")))
+    # The browser Origin is the public site. Streamlit compares it with Host,
+    # which on this hop is the loopback server, so send a matching loopback origin.
+    headers.append(("Host", f"{_HOST}:{_PORT}"))
+    headers.append(("Origin", f"http://{_HOST}:{_PORT}"))
     return headers
+
+
+def _subprotocols(scope) -> list[str]:
+    protocols: list[str] = []
+    for key, value in scope.get("headers") or []:
+        if key.lower() != b"sec-websocket-protocol":
+            continue
+        protocols.extend(
+            part.strip() for part in value.decode("latin1").split(",") if part.strip()
+        )
+    return protocols or ["streamlit"]
+
+
+def _response_header_pairs(response) -> list[tuple[bytes, bytes]]:
+    """Keep repeated headers, including every Set-Cookie."""
+    pairs = [
+        (key, value)
+        for key, value in response.headers.raw
+        if key.lower() not in _HOP_BY_HOP
+    ]
+    return pairs
+
+
+# Host env names for the same secrets.toml fields the app already reads.
+_SECRET_ENV = {
+    ("supabase", "url"): "SUPABASE_URL",
+    ("supabase", "key"): "SUPABASE_KEY",
+    ("supabase", "anon_key"): "SUPABASE_ANON_KEY",
+    ("supabase", "jwt_secret"): "SUPABASE_JWT_SECRET",
+    ("auth", "cookie_secret"): "STREAMLIT_AUTH_COOKIE_SECRET",
+    ("auth", "client_id"): "STREAMLIT_AUTH_CLIENT_ID",
+    ("auth", "client_secret"): "STREAMLIT_AUTH_CLIENT_SECRET",
+    ("auth", "redirect_uri"): "STREAMLIT_AUTH_REDIRECT_URI",
+    ("auth", "server_metadata_url"): "STREAMLIT_AUTH_SERVER_METADATA_URL",
+}
+
+
+def _toml_string(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+    return f'"{escaped}"'
+
+
+def materialize_secrets(root: Path, env: Mapping[str, str]) -> bool:
+    """Write .streamlit/secrets.toml from host env when the file is absent.
+
+    Does nothing if a secrets file is already present. Returns whether a file
+    was written. Values are not logged.
+    """
+    path = root / ".streamlit" / "secrets.toml"
+    if path.exists():
+        return False
+    sections: dict[str, dict[str, str]] = {}
+    for (section, key), env_name in _SECRET_ENV.items():
+        value = env.get(env_name)
+        if not value:
+            continue
+        sections.setdefault(section, {})[key] = value
+    auth = sections.get("auth")
+    if auth is not None and "cookie_secret" not in auth:
+        auth["cookie_secret"] = secrets.token_hex(32)
+    if not sections:
+        return False
+    lines: list[str] = []
+    for section, values in sections.items():
+        lines.append(f"[{section}]")
+        for key, value in values.items():
+            lines.append(f"{key} = {_toml_string(value)}")
+        if section == "auth" and "client_id" in values:
+            lines.append('providers = ["google"]')
+        lines.append("")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines), encoding="utf-8")
+    os.chmod(path, 0o600)
+    return True
 
 
 async def _lifespan(receive, send) -> None:
@@ -131,11 +221,7 @@ async def _http(scope, receive, send) -> None:
             headers=_forward_headers(scope),
         )
     payload = response.content
-    response_headers = [
-        (key.encode("latin1"), value.encode("latin1"))
-        for key, value in response.headers.items()
-        if key.lower().encode("latin1") not in _HOP_BY_HOP
-    ]
+    response_headers = _response_header_pairs(response)
     response_headers.append((b"content-length", str(len(payload)).encode()))
     await send(
         {
@@ -158,9 +244,13 @@ async def _websocket(scope, receive, send) -> None:
         async with websockets.connect(
             _upstream_url(scope, "ws"),
             additional_headers=_forward_headers(scope),
+            subprotocols=_subprotocols(scope),
             max_size=None,
         ) as upstream:
-            await send({"type": "websocket.accept"})
+            accept: dict = {"type": "websocket.accept"}
+            if upstream.subprotocol:
+                accept["subprotocol"] = upstream.subprotocol
+            await send(accept)
 
             async def client_to_upstream() -> None:
                 while True:
