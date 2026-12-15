@@ -12,6 +12,55 @@ def _load(name: str) -> dict:
     return json.loads((FIXTURE_DIR / name).read_text())
 
 
+def test_fetch_product_keeps_open_food_facts_image(mocker):
+    mock_resp = mocker.MagicMock(status_code=200)
+    mock_resp.json.return_value = _load("off_tesco_bread.json")
+    mocker.patch("utils.food_lookup.requests.get", return_value=mock_resp)
+
+    product = food_lookup.fetch_product("5012345678900")
+    assert product.image_url == (
+        "https://images.openfoodfacts.org/images/products/501/234/567/8900/front.1.200.jpg"
+    )
+
+
+def test_fetch_product_drops_untrusted_image_url(mocker):
+    payload = _load("off_tesco_bread.json")
+    payload["product"]["image_small_url"] = "https://example.com/img.jpg"
+    mock_resp = mocker.MagicMock(status_code=200)
+    mock_resp.json.return_value = payload
+    mocker.patch("utils.food_lookup.requests.get", return_value=mock_resp)
+
+    product = food_lookup.fetch_product("5012345678900")
+    assert product.image_url is None
+
+
+def test_fetch_product_image_rejects_private_and_redirects(mocker):
+    get = mocker.patch("utils.food_lookup.requests.get")
+    assert food_lookup.fetch_product_image("http://127.0.0.1/secret") is None
+    assert food_lookup.fetch_product_image("https://example.com/img.jpg") is None
+    get.assert_not_called()
+
+    redirect = mocker.MagicMock(status_code=302)
+    redirect.headers = {"Location": "http://127.0.0.1/secret"}
+    get.return_value = redirect
+    image_url = "https://images.openfoodfacts.org/images/products/1/front.jpg"
+    assert food_lookup.fetch_product_image(image_url) is None
+    get.assert_called_once()
+    assert get.call_args.args[0] == image_url
+    assert get.call_args.kwargs["allow_redirects"] is False
+
+
+def test_fetch_product_image_returns_allowlisted_bytes(mocker):
+    body = b"\xff\xd8\xff" + b"jpeg-bytes"
+    ok = mocker.MagicMock(status_code=200)
+    ok.headers = {"Content-Type": "image/jpeg"}
+    ok.iter_content.return_value = [body]
+    mocker.patch("utils.food_lookup.requests.get", return_value=ok)
+
+    image_url = "https://static.openfoodfacts.org/images/products/1/front.jpg"
+    assert food_lookup.fetch_product_image(image_url) == body
+
+
 def test_fetch_product_success(mocker):
     mock_resp = mocker.MagicMock(status_code=200)
     mock_resp.json.return_value = _load("off_tesco_bread.json")

@@ -4,7 +4,7 @@
   "product": {
     "product_name": "Tesco Wholemeal Bread",
     "serving_size": "44 g",
-    "image_small_url": "https://example.com/img.jpg",
+    "image_small_url": "https://images.openfoodfacts.org/images/products/501/234/567/8900/front.1.200.jpg",
     "nutriments": {
       "energy-kcal_100g": 238,
       "proteins_100g": 12,

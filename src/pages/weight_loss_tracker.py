@@ -22,7 +22,7 @@ from utils.units import (
     target_date_for_rate,
     today_local,
 )
-from utils.food_lookup import compute_portion, fetch_product
+from utils.food_lookup import compute_portion, fetch_product, fetch_product_image
 from utils.badges import BADGES, evaluate as evaluate_badges
 from utils.db import WeightLossValidationError
 
@@ -656,7 +656,11 @@ with tab_today:
             if product is not None:
                 cols = st.columns([1, 3])
                 if product.image_url:
-                    cols[0].image(product.image_url, width=80)
+                    image_cache = st.session_state.setdefault("off_image_cache", {})
+                    if product.image_url not in image_cache:
+                        image_cache[product.image_url] = fetch_product_image(product.image_url)
+                    if image_cache[product.image_url]:
+                        cols[0].image(image_cache[product.image_url], width=80)
                 cols[1].markdown(f"**{product.name}**")
                 per_100g = (
                     f"{product.kcal_per_100g or '?'} kcal · "

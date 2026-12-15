@@ -358,11 +358,11 @@ with tabs[1]:
                     delete_cat = st.form_submit_button("Delete Category", type="secondary")
                 
                 if update_cat:
-                    db_handler.update_category(selected_category["id"], new_name)
+                    db_handler.update_category(selected_category["id"], new_name, user_id)
                     load_user_data(user_id)
                     st.success(f"Category updated to '{new_name}'!")
                 elif delete_cat:
-                    db_handler.delete_category(selected_category["id"])
+                    db_handler.delete_category(selected_category["id"], user_id)
                     load_user_data(user_id)
                     st.success(f"Category '{category_to_edit}' deleted!")
     
@@ -418,11 +418,11 @@ with tabs[1]:
                     delete_acc = st.form_submit_button("Delete Account", type="secondary")
                 
                 if update_acc:
-                    db_handler.update_account(selected_account["id"], new_account_name)
+                    db_handler.update_account(selected_account["id"], new_account_name, user_id)
                     load_user_data(user_id)
                     st.success(f"Account updated to '{new_account_name}'!")
                 elif delete_acc:
-                    db_handler.delete_account(selected_account["id"])
+                    db_handler.delete_account(selected_account["id"], user_id)
                     load_user_data(user_id)
                     st.success(f"Account '{account_to_edit}' deleted!")
 
@@ -489,7 +489,7 @@ with tabs[2]:
                         st.error("❌ Currency conversion failed. Please try again or use GBP.")
                         st.stop()
                 
-                db_handler.save_account_value(selected_account["id"], date.strftime("%Y-%m-%d"), final_value)
+                db_handler.save_account_value(selected_account["id"], date.strftime("%Y-%m-%d"), final_value, user_id)
                 st.success(f"Account {account} value for {date} saved successfully!")
                 # Refresh the page to show the new data
                 st.rerun()
@@ -556,7 +556,8 @@ with tabs[2]:
                         db_handler.update_account_value(
                             account_name=row["account_name"],
                             date=row["date"].strftime("%Y-%m-%d"),
-                            value=formatted_value
+                            value=formatted_value,
+                            user_id=user_id,
                         )
                 st.success("Updated the database with changes.")
                 # Refresh the data
