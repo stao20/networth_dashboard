@@ -18,6 +18,7 @@ import socket
 import tempfile
 import threading
 import time
+import tomllib
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -191,6 +192,9 @@ def _response_header_pairs(response) -> list[tuple[bytes, bytes]]:
 
 
 # Host env names for the same secrets.toml fields the app already reads.
+# client_id, client_secret, and server_metadata_url are written both in [auth]
+# (the default provider, st.login() with no name) and in [auth.google].
+# st.login("google") ignores the flat client fields and reads [auth.google].
 _SECRET_ENV = {
     ("supabase", "url"): "SUPABASE_URL",
     ("supabase", "key"): "SUPABASE_KEY",
@@ -202,6 +206,11 @@ _SECRET_ENV = {
     ("auth", "redirect_uri"): "STREAMLIT_AUTH_REDIRECT_URI",
     ("auth", "server_metadata_url"): "STREAMLIT_AUTH_SERVER_METADATA_URL",
 }
+_GOOGLE_PROVIDER_ENV = (
+    ("client_id", "STREAMLIT_AUTH_CLIENT_ID"),
+    ("client_secret", "STREAMLIT_AUTH_CLIENT_SECRET"),
+    ("server_metadata_url", "STREAMLIT_AUTH_SERVER_METADATA_URL"),
+)
 
 
 def _toml_string(value: str) -> str:
@@ -212,6 +221,50 @@ def _toml_string(value: str) -> str:
         .replace("\r", "\\r")
     )
     return f'"{escaped}"'
+
+
+def _google_provider_from_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Credentials for [auth.google]. Empty unless every required value is set."""
+    provider: dict[str, str] = {}
+    for key, env_name in _GOOGLE_PROVIDER_ENV:
+        value = env.get(env_name)
+        if not value:
+            return {}
+        provider[key] = value
+    return provider
+
+
+def _toml_table(section: str, values: Mapping[str, str]) -> str:
+    lines = [f"[{section}]"]
+    for key, value in values.items():
+        lines.append(f"{key} = {_toml_string(value)}")
+    return "\n".join(lines)
+
+
+def _mapping_get(mapping: Mapping, key: str) -> Mapping | None:
+    value = mapping.get(key)
+    return value if isinstance(value, Mapping) else None
+
+
+def _append_google_provider(path: Path, provider: Mapping[str, str]) -> None:
+    """Add [auth.google] to an existing secrets file that only has flat [auth]."""
+    try:
+        existing = path.read_text(encoding="utf-8")
+        parsed = tomllib.loads(existing)
+    except (OSError, tomllib.TOMLDecodeError):
+        return
+    auth = _mapping_get(parsed, "auth")
+    google = _mapping_get(auth, "google") if auth is not None else None
+    # A second [auth.google] table is invalid TOML, so leave a partial one alone.
+    if google is not None:
+        return
+    prefix = "" if existing.endswith("\n") or existing == "" else "\n"
+    addition = prefix + "\n" + _toml_table("auth.google", provider) + "\n"
+    path.write_text(existing + addition, encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _stable_cookie_secret(env: Mapping[str, str]) -> str | None:
@@ -255,12 +308,23 @@ def materialize_secrets(
 ) -> Path | None:
     """Write secrets.toml from host env when the project file is absent.
 
-    Returns the file Streamlit should load, or None to keep Streamlit's default
-    search. The project directory is used when it is writable; otherwise a temp
-    directory is used. Values are not logged.
+    If that file is already present, add a missing ``[auth.google]`` table from
+    the host env and leave every other value unchanged. Returns the file
+    Streamlit should load, or None to keep Streamlit's default search. The
+    project directory is used when it is writable; otherwise a temp directory
+    is used. Values are not logged.
     """
+    provider = _google_provider_from_env(env)
     path = _secrets_write_path(root, fallback_dir)
     if path is None:
+        # A previous process may have written flat [auth] only. st.login("google")
+        # still fails until [auth.google] exists. Leave every other value as-is.
+        project = root / ".streamlit" / "secrets.toml"
+        if provider and project.is_file():
+            try:
+                _append_google_provider(project, provider)
+            except OSError:
+                pass
         return None
     sections: dict[str, dict[str, str]] = {}
     for (section, key), env_name in _SECRET_ENV.items():
@@ -273,18 +337,13 @@ def materialize_secrets(
         cookie_secret = _stable_cookie_secret(env)
         if cookie_secret:
             auth["cookie_secret"] = cookie_secret
+    if provider:
+        sections["auth.google"] = provider
     if not sections:
         return None
-    lines: list[str] = []
-    for section, values in sections.items():
-        lines.append(f"[{section}]")
-        for key, value in values.items():
-            lines.append(f"{key} = {_toml_string(value)}")
-        if section == "auth" and "client_id" in values:
-            lines.append('providers = ["google"]')
-        lines.append("")
+    lines = [_toml_table(section, values) for section, values in sections.items()]
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines), encoding="utf-8")
+    path.write_text("\n\n".join(lines) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
     return path
 
