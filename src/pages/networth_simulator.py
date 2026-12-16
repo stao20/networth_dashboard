@@ -1,3 +1,5 @@
+import html
+
 import streamlit as st
 import numpy as np
 import pandas as pd
@@ -476,7 +478,10 @@ with st.sidebar:
             
             with col1:
                 # Display report name and date on same line
-                st.markdown(f"**{report_name}**")
+                st.markdown(
+                    f"**{html.escape(report_name, quote=True)}**",
+                    unsafe_allow_html=True,
+                )
                 st.caption(f"{created_at[:10] if created_at != 'Unknown' else 'Unknown'}", help="Created date")
             
             with col2:
@@ -631,10 +636,10 @@ else:
                 contribution_label = "Monthly" if contribution_type == "Monthly" else "Yearly"
                 pot_settings_html += f"""\
                 <div class="pot-card">
-                    <h4>{pot_item.name}</h4>
+                    <h4>{html.escape(pot_item.name, quote=True)}</h4>
                     <ul>
                         <li><strong>Initial Amount:</strong> £{pot_item.initial if pot_item.initial is not None else 0.0:,.2f}</li>
-                        <li><strong>{contribution_label} Contribution:</strong> £{pot_item.monthly if pot_item.monthly is not None else 0.0:,.2f}</li>
+                        <li><strong>{html.escape(contribution_label, quote=True)} Contribution:</strong> £{pot_item.monthly if pot_item.monthly is not None else 0.0:,.2f}</li>
                         <li><strong>Annual Return Rate:</strong> {pot_item.rate if pot_item.rate is not None else 0.0:.2f}%</li>
                     </ul>
                 </div>
@@ -846,7 +851,7 @@ else:
                     
                     <div class="section">
                         <h2>📋 Selected Pots</h2>
-                        <p><strong>Active Pots:</strong> {', '.join(selected_pots)}</p>
+                        <p><strong>Active Pots:</strong> {', '.join(html.escape(name, quote=True) for name in selected_pots)}</p>
                     </div>
                     
                     <div class="section">

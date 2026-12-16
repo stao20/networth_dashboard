@@ -1,13 +1,116 @@
 from abc import ABC, abstractmethod
+import base64
+import contextvars
 from datetime import date
+import functools
+import hashlib
+import hmac
+import inspect
 import logging
 import os
+import time
 import streamlit as st
 
 import pandas as pd
 import sqlite3
 import json
+from httpx import Auth
 from supabase import create_client
+
+# Google subject for the signed-in visitor. Set per call so one shared client
+# cannot mix two visitors. Requests send a JWT signed with the project secret,
+# never an unsigned user header.
+_current_user_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "networth_user_id", default=None
+)
+_USER_JWT_TTL_S = 60 * 60
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _jwt_payload(token: str) -> dict:
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(part))
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def jwt_role(token: str) -> str | None:
+    role = _jwt_payload(token).get("role")
+    return role if isinstance(role, str) else None
+
+
+def mint_user_jwt(user_id: str, secret: str, *, now: int | None = None) -> str:
+    """HS256 login token whose `sub` is this visitor's Google subject."""
+    if not user_id:
+        raise ValueError("user_id is required")
+    if not secret:
+        raise ValueError("supabase.jwt_secret is required to sign the login token.")
+    issued = int(time.time() if now is None else now)
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "aud": "authenticated",
+        "role": "authenticated",
+        "iss": "supabase",
+        "sub": str(user_id),
+        "iat": issued,
+        "exp": issued + _USER_JWT_TTL_S,
+    }
+    signing_input = ".".join(
+        _b64url(json.dumps(part, separators=(",", ":")).encode())
+        for part in (header, payload)
+    )
+    signature = hmac.new(secret.encode(), signing_input.encode(), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64url(signature)}"
+
+
+def anon_api_key(section) -> str:
+    """API key for the gateway.
+
+    Prefer the anon key when it is set. If it is absent, use the configured
+    project key so the app still runs without a separate anon key.
+    """
+    if "anon_key" in section and jwt_role(section["anon_key"]) != "service_role":
+        return section["anon_key"]
+    return section["key"]
+
+
+class _UserJwtAuth(Auth):
+    def __init__(self, jwt_secret: str):
+        self._jwt_secret = jwt_secret
+
+    def auth_flow(self, request):
+        user_id = _current_user_id.get()
+        if not user_id:
+            raise ValueError("user_id is required")
+        token = mint_user_jwt(user_id, self._jwt_secret)
+        request.headers["Authorization"] = f"Bearer {token}"
+        yield request
+
+
+def _scoped(method):
+    """Bind the signed-in user for the duration of a database call."""
+    signature = inspect.signature(method)
+
+    @functools.wraps(method)
+    def wrapped(self, *args, **kwargs):
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        user_id = bound.arguments.get("user_id", bound.arguments.get("google_id"))
+        if not user_id:
+            raise ValueError("user_id is required")
+        token = _current_user_id.set(str(user_id))
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            _current_user_id.reset(token)
+
+    return wrapped
 
 from utils.tracker_balances import latest_balances_from_account_df
 
@@ -81,10 +184,19 @@ class SQLiteHandler(DatabaseHandler):
 class SupabaseHandler(DatabaseHandler):
     def __init__(self):
         """Initialize Supabase client"""
-        supabase_url = st.secrets["supabase"]["url"]
-        supabase_key = st.secrets["supabase"]["key"]
+        section = st.secrets["supabase"]
+        supabase_url = section["url"]
+        jwt_secret = section["jwt_secret"] if "jwt_secret" in section else ""
+        supabase_key = anon_api_key(section)
         self.supabase = create_client(supabase_url, supabase_key)
+        session = getattr(self.supabase.postgrest, "session", None)
+        if jwt_secret and session is not None:
+            # A signed login token lets row-level security see the visitor.
+            # Without the signing secret, the project key is used as-is.
+            session.headers.pop("Authorization", None)
+            session.auth = _UserJwtAuth(jwt_secret)
 
+    @_scoped
     def get_or_create_user(self, google_id: str, email: str, name: str) -> dict:
         """Get or create a user in the database"""
         try:
@@ -107,6 +219,7 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in get_or_create_user: {str(e)}")
             raise
 
+    @_scoped
     def get_user_categories(self, user_id: str) -> list:
         """Get all categories for a user"""
         try:
@@ -116,6 +229,7 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in get_user_categories: {str(e)}")
             return []
 
+    @_scoped
     def create_category(self, user_id: str, name: str) -> dict:
         """Create a new category"""
         try:
@@ -137,25 +251,42 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in create_category: {str(e)}")
             raise
 
-    def update_category(self, category_id: str, name: str) -> dict:
-        """Update a category"""
+    @_scoped
+    def update_category(self, category_id: str, name: str, user_id: str) -> dict:
+        """Rename a category that belongs to this user."""
         try:
-            response = self.supabase.table("categories").update({
-                "name": name
-            }).eq("id", category_id).execute()
+            response = (
+                self.supabase.table("categories")
+                .update({"name": name})
+                .eq("id", category_id)
+                .eq("user_id", user_id)
+                .execute()
+            )
+            if not response.data:
+                raise ValueError("Category not found or access denied")
             return response.data[0]
         except Exception as e:
             logging.error(f"Error in update_category: {str(e)}")
             raise
 
-    def delete_category(self, category_id: str):
-        """Delete a category"""
+    @_scoped
+    def delete_category(self, category_id: str, user_id: str):
+        """Delete a category that belongs to this user."""
         try:
-            self.supabase.table("categories").delete().eq("id", category_id).execute()
+            response = (
+                self.supabase.table("categories")
+                .delete()
+                .eq("id", category_id)
+                .eq("user_id", user_id)
+                .execute()
+            )
+            if not response.data:
+                raise ValueError("Category not found or access denied")
         except Exception as e:
             logging.error(f"Error in delete_category: {str(e)}")
             raise
 
+    @_scoped
     def get_user_accounts(self, user_id: str) -> list:
         """Get all accounts for a user"""
         try:
@@ -175,9 +306,21 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in get_user_accounts: {str(e)}")
             return []
 
+    @_scoped
     def create_account(self, user_id: str, category_id: str, name: str) -> dict:
         """Create a new account"""
         try:
+            owned_category = (
+                self.supabase.table("categories")
+                .select("id")
+                .eq("id", category_id)
+                .eq("user_id", user_id)
+                .limit(1)
+                .execute()
+            )
+            if not owned_category.data:
+                raise ValueError("Category not found or access denied")
+
             # Check if account already exists
             existing = self.supabase.table("accounts").select("*").eq("user_id", user_id).eq("name", name).execute()
             if existing.data:
@@ -197,25 +340,42 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in create_account: {str(e)}")
             raise
 
-    def update_account(self, account_id: str, name: str) -> dict:
-        """Update an account"""
+    @_scoped
+    def update_account(self, account_id: str, name: str, user_id: str) -> dict:
+        """Rename an account that belongs to this user."""
         try:
-            response = self.supabase.table("accounts").update({
-                "name": name
-            }).eq("id", account_id).execute()
+            response = (
+                self.supabase.table("accounts")
+                .update({"name": name})
+                .eq("id", account_id)
+                .eq("user_id", user_id)
+                .execute()
+            )
+            if not response.data:
+                raise ValueError("Account not found or access denied")
             return response.data[0]
         except Exception as e:
             logging.error(f"Error in update_account: {str(e)}")
             raise
 
-    def delete_account(self, account_id: str):
-        """Delete an account"""
+    @_scoped
+    def delete_account(self, account_id: str, user_id: str):
+        """Delete an account that belongs to this user."""
         try:
-            self.supabase.table("accounts").delete().eq("id", account_id).execute()
+            response = (
+                self.supabase.table("accounts")
+                .delete()
+                .eq("id", account_id)
+                .eq("user_id", user_id)
+                .execute()
+            )
+            if not response.data:
+                raise ValueError("Account not found or access denied")
         except Exception as e:
             logging.error(f"Error in delete_account: {str(e)}")
             raise
 
+    @_scoped
     def load_account_data(self, user_id: str) -> pd.DataFrame:
         """Load all account values with account and category names"""
         try:
@@ -257,6 +417,7 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in load_account_data: {str(e)}")
             return pd.DataFrame()
 
+    @_scoped
     def get_latest_balances(
         self,
         user_id: str,
@@ -271,9 +432,21 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in get_latest_balances: {str(e)}")
             return []
 
-    def save_account_value(self, account_id: str, date: str, value: float) -> dict:
-        """Save or update an account value"""
+    @_scoped
+    def save_account_value(self, account_id: str, date: str, value: float, user_id: str) -> dict:
+        """Save or update an account value for an account this user owns."""
         try:
+            owned = (
+                self.supabase.table("accounts")
+                .select("id")
+                .eq("id", account_id)
+                .eq("user_id", user_id)
+                .limit(1)
+                .execute()
+            )
+            if not owned.data:
+                raise ValueError("Account not found or access denied")
+
             # Format the value as a string with 2 decimal places
             formatted_value = "{:.2f}".format(value)
             
@@ -294,44 +467,54 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in save_account_value: {str(e)}")
             raise
 
-    def update_account_value(self, account_name: str, date: str, value: float) -> dict:
-        """Update an account value using account name and date"""
+    @_scoped
+    def update_account_value(self, account_name: str, date: str, value: float, user_id: str) -> dict:
+        """Update a balance for this user's account. Names are unique per user, not globally."""
         try:
-            # First get the account_id using the account name
-            account_response = self.supabase.table("accounts").select("id").eq("name", account_name).single().execute()
-            if not account_response.data:
-                raise ValueError(f"Account {account_name} not found")
-            
-            account_id = account_response.data["id"]
-            
-            # Format the value as a string with 2 decimal places
-            formatted_value = "{:.2f}".format(value)
-            
-            # Then update the value using account_id and date
-            response = self.supabase.table("account_values") \
-                .update({"value": formatted_value}) \
-                .eq("account_id", account_id) \
-                .eq("date", date) \
+            account_response = (
+                self.supabase.table("accounts")
+                .select("id")
+                .eq("name", account_name)
+                .eq("user_id", user_id)
+                .limit(1)
                 .execute()
-            
-            return response.data[0] if response.data else None
+            )
+            if not account_response.data:
+                raise ValueError("Account not found or access denied")
+
+            account_id = account_response.data[0]["id"]
+            formatted_value = "{:.2f}".format(value)
+            response = (
+                self.supabase.table("account_values")
+                .update({"value": formatted_value})
+                .eq("account_id", account_id)
+                .eq("date", date)
+                .execute()
+            )
+            if not response.data:
+                raise ValueError("Account value not found or access denied")
+            return response.data[0]
         except Exception as e:
             logging.error(f"Error in update_account_value: {str(e)}")
             raise
 
+    @_scoped
     def delete_entries_by_date(self, date: str, user_id: str):
         """Delete all entries for a specific date"""
         try:
             # First get all account IDs for the user
             accounts_response = self.supabase.table("accounts").select("id").eq("user_id", user_id).execute()
             account_ids = [acc["id"] for acc in accounts_response.data]
-            
+            if not account_ids:
+                return
+
             # Then delete account values for those accounts on the specified date
             self.supabase.table("account_values").delete().eq("date", date).in_("account_id", account_ids).execute()
         except Exception as e:
             logging.error(f"Error in delete_entries_by_date: {str(e)}")
             raise
 
+    @_scoped
     def save_simulation_report(self, user_id: str, name: str, report_data: dict) -> dict:
         """Save or update a simulation report"""
         try:
@@ -353,6 +536,7 @@ class SupabaseHandler(DatabaseHandler):
                         "updated_at": "now()"
                     }) \
                     .eq("id", existing.data[0]["id"]) \
+                    .eq("user_id", user_id) \
                     .execute()
             else:
                 # Insert new report
@@ -369,6 +553,7 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in save_simulation_report: {str(e)}")
             raise
 
+    @_scoped
     def get_user_simulation_reports(self, user_id: str) -> list:
         """Get all simulation reports for a user (metadata only)"""
         try:
@@ -383,6 +568,7 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in get_user_simulation_reports: {str(e)}")
             return []
 
+    @_scoped
     def load_simulation_report(self, report_id: str, user_id: str) -> dict:
         """Load a full simulation report with data"""
         try:
@@ -405,6 +591,7 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in load_simulation_report: {str(e)}")
             raise
 
+    @_scoped
     def delete_simulation_report(self, report_id: str, user_id: str):
         """Delete a simulation report"""
         try:
@@ -421,6 +608,7 @@ class SupabaseHandler(DatabaseHandler):
             logging.error(f"Error in delete_simulation_report: {str(e)}")
             raise
 
+    @_scoped
     def rename_simulation_report(self, report_id: str, user_id: str, new_name: str) -> dict:
         """Rename a simulation report"""
         try:
@@ -450,6 +638,7 @@ class SupabaseHandler(DatabaseHandler):
     _VLCD_MAX_DAYS = 84  # 12 weeks per NHS guidance
     _KCAL_BOUNDS = (400, 5000)
 
+    @_scoped
     def create_weight_plan(
         self,
         *,
@@ -501,6 +690,7 @@ class SupabaseHandler(DatabaseHandler):
         )
         return resp.data[0]["id"]
 
+    @_scoped
     def get_active_weight_plan(self, user_id: str) -> dict | None:
         resp = (
             self.supabase.table("weight_plans")
@@ -513,6 +703,7 @@ class SupabaseHandler(DatabaseHandler):
         rows = resp.data or []
         return rows[0] if rows else None
 
+    @_scoped
     def get_weight_plans(self, user_id: str) -> list[dict]:
         resp = (
             self.supabase.table("weight_plans")
@@ -523,6 +714,7 @@ class SupabaseHandler(DatabaseHandler):
         )
         return resp.data or []
 
+    @_scoped
     def update_weight_plan(
         self,
         *,
@@ -593,6 +785,7 @@ class SupabaseHandler(DatabaseHandler):
             .execute()
         )
 
+    @_scoped
     def abandon_weight_plan(self, *, plan_id: str, user_id: str) -> None:
         (
             self.supabase.table("weight_plans")
@@ -603,6 +796,7 @@ class SupabaseHandler(DatabaseHandler):
             .execute()
         )
 
+    @_scoped
     def complete_and_start_next_plan(
         self,
         *,
@@ -633,6 +827,7 @@ class SupabaseHandler(DatabaseHandler):
     _ALLOWED_INTENSITIES = ("moderate", "vigorous")
     _ALLOWED_SOURCES = ("manual", "barcode")
 
+    @_scoped
     def save_weight_entry(
         self, *, user_id: str, log_date, weight_kg: float, notes: str | None = None
     ) -> dict:
@@ -653,6 +848,7 @@ class SupabaseHandler(DatabaseHandler):
         )
         return (resp.data or [{}])[0]
 
+    @_scoped
     def save_food_entry(
         self,
         *,
@@ -699,6 +895,7 @@ class SupabaseHandler(DatabaseHandler):
         resp = self.supabase.table("food_entries").insert(payload).execute()
         return (resp.data or [{}])[0]
 
+    @_scoped
     def save_exercise_entry(
         self,
         *,
@@ -733,6 +930,7 @@ class SupabaseHandler(DatabaseHandler):
         resp = self.supabase.table("exercise_entries").insert(payload).execute()
         return (resp.data or [{}])[0]
 
+    @_scoped
     def delete_food_entry(self, *, entry_id: str, user_id: str) -> None:
         (
             self.supabase.table("food_entries")
@@ -742,6 +940,7 @@ class SupabaseHandler(DatabaseHandler):
             .execute()
         )
 
+    @_scoped
     def delete_exercise_entry(self, *, entry_id: str, user_id: str) -> None:
         (
             self.supabase.table("exercise_entries")
@@ -751,6 +950,7 @@ class SupabaseHandler(DatabaseHandler):
             .execute()
         )
 
+    @_scoped
     def update_food_entry(self, *, entry_id: str, user_id: str, **fields) -> dict:
         if not fields:
             return {}
@@ -785,6 +985,7 @@ class SupabaseHandler(DatabaseHandler):
         )
         return (resp.data or [{}])[0]
 
+    @_scoped
     def update_exercise_entry(self, *, entry_id: str, user_id: str, **fields) -> dict:
         if not fields:
             return {}
@@ -820,6 +1021,7 @@ class SupabaseHandler(DatabaseHandler):
         )
         return (resp.data or [{}])[0]
 
+    @_scoped
     def load_recent_logs(
         self, user_id: str, since_date
     ) -> tuple["pd.DataFrame", "pd.DataFrame", "pd.DataFrame"]:
@@ -864,6 +1066,7 @@ class SupabaseHandler(DatabaseHandler):
 
     # ---- badges ----------------------------------------------------
 
+    @_scoped
     def record_earned_badges(self, user_id: str, new_badges: list) -> None:
         """Insert NewBadge rows. No-op for empty input.
 
@@ -888,6 +1091,7 @@ class SupabaseHandler(DatabaseHandler):
             .execute()
         )
 
+    @_scoped
     def get_earned_badges(self, user_id: str) -> list[dict]:
         resp = (
             self.supabase.table("earned_badges")
@@ -898,6 +1102,7 @@ class SupabaseHandler(DatabaseHandler):
         )
         return resp.data or []
 
+    @_scoped
     def already_earned_keys(self, user_id: str) -> set:
         """Return the set understood by badges.evaluate's ``already_earned``.
 

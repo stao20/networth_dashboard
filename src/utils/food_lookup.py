@@ -5,6 +5,7 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
 
@@ -13,6 +14,21 @@ logger = logging.getLogger(__name__)
 _OFF_URL = "https://world.openfoodfacts.org/api/v2/product/{barcode}.json"
 _TIMEOUT_S = 5.0
 _NUTRIENTS_PER_100G = ("kcal", "protein", "carbs", "fat", "fibre", "sugar")
+_MAX_IMAGE_BYTES = 2_000_000
+_MAX_IMAGE_REDIRECTS = 3
+# Product photos are loaded by the server. Only these image hosts are fetched.
+_ALLOWED_IMAGE_HOSTS = frozenset({
+    "images.openfoodfacts.org",
+    "static.openfoodfacts.org",
+    "images.openfoodfacts.net",
+    "static.openfoodfacts.net",
+})
+_IMAGE_MAGIC = (
+    b"\xff\xd8\xff",  # jpeg
+    b"\x89PNG\r\n\x1a\n",
+    b"GIF87a",
+    b"GIF89a",
+)
 
 
 @dataclass
@@ -66,8 +82,86 @@ def fetch_product(barcode: str) -> Optional[OffProduct]:
         fat_per_100g=_num("fat_100g"),
         fibre_per_100g=_num("fiber_100g"),
         sugar_per_100g=_num("sugars_100g"),
-        image_url=product.get("image_small_url"),
+        image_url=allowed_product_image_url(product.get("image_small_url")),
     )
+
+
+def allowed_product_image_url(url: Optional[str]) -> Optional[str]:
+    """Return ``url`` when it is an https Open Food Facts image, else None."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    parsed = urlsplit(url.strip())
+    if parsed.scheme != "https" or parsed.username or parsed.password:
+        return None
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host not in _ALLOWED_IMAGE_HOSTS or parsed.port not in (None, 443):
+        return None
+    return urlunsplit((parsed.scheme, host, parsed.path, parsed.query, ""))
+
+
+def fetch_product_image(url: Optional[str]) -> Optional[bytes]:
+    """Download a product image from an allowlisted host.
+
+    Redirects are followed only when the next URL is also allowlisted.
+    Anything else, including a non-image body, is not returned.
+    """
+    current = allowed_product_image_url(url)
+    if current is None:
+        return None
+    try:
+        for _ in range(_MAX_IMAGE_REDIRECTS + 1):
+            resp = requests.get(
+                current,
+                timeout=_TIMEOUT_S,
+                allow_redirects=False,
+                stream=True,
+            )
+            try:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    current = allowed_product_image_url(
+                        urljoin(current, resp.headers.get("Location", ""))
+                    )
+                    if current is None:
+                        return None
+                    continue
+                if resp.status_code != 200:
+                    return None
+                content_type = resp.headers.get("Content-Type") or ""
+                chunks = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > _MAX_IMAGE_BYTES:
+                        return None
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    logger.warning("Product image close failed", exc_info=True)
+            if not _looks_like_image(data, content_type):
+                return None
+            return data
+    except Exception:
+        logger.warning("Product image lookup failed", exc_info=True)
+        return None
+    return None
+
+
+def _looks_like_image(data: bytes, content_type: str) -> bool:
+    if not data:
+        return False
+    ctype = content_type.split(";")[0].strip().lower()
+    if ctype.startswith("image/"):
+        return True
+    if ctype and ctype not in ("application/octet-stream", "binary/octet-stream"):
+        return False
+    if data.startswith(_IMAGE_MAGIC):
+        return True
+    return len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP"
 
 
 def compute_portion(
