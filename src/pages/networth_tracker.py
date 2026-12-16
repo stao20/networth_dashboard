@@ -5,12 +5,12 @@ import plotly.graph_objects as go
 from typing import Dict, List
 
 from config import Config
-from utils.auth import GoogleAuth
+from utils.auth import current_session, display_name, signed_out_message
+from utils.db import ProfileEmailTaken
 from utils.currency import get_currency_list, convert_currency, format_currency, get_currency_display_name
 from utils.tracker_balances import custom_group_members, custom_group_name_error, normalize_custom_groups
 
 db_handler = Config.DB_HANDLER
-auth = GoogleAuth()
 
 # Initialize session state for categories and accounts
 if "categories" not in st.session_state:
@@ -93,21 +93,26 @@ st.title(
     + (":money_with_wings: " if Config.is_prod() else ":dollar:")
 )
 
-user_info = auth.login_button()
-
-if not user_info:
-    st.warning("Please log in to access your net worth dashboard.")
+session = current_session()
+if not session["user_id"]:
+    st.warning(signed_out_message(session))
     st.stop()
 
-user_id, user_email, user_name = user_info
-db_handler.get_or_create_user(user_id, user_email, user_name)
+user_id = session["user_id"]
+user_email = session["email"]
+user_name = display_name(session)
+try:
+    db_handler.get_or_create_user(user_id, user_email, user_name)
+except ProfileEmailTaken:
+    st.error(
+        "An existing profile already uses this sign-in email. "
+        "Those records have not been moved to this sign-in yet."
+    )
+    st.stop()
 load_user_data(user_id)
 
-# Show logout button in sidebar
 with st.sidebar:
     st.write(f"Welcome, {user_name}!")
-    if st.button("Logout"):
-        auth.logout()
 
 # Load account data before creating tabs
 account_data = db_handler.load_account_data(user_id)

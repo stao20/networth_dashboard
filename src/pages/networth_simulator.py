@@ -7,12 +7,12 @@ import plotly.graph_objs as go
 from utils.models import Pot
 from datetime import date, datetime
 from config import Config
-from utils.auth import GoogleAuth
+from utils.auth import current_session, display_name, signed_out_message
+from utils.db import ProfileEmailTaken
 from utils.tracker_balances import latest_balances_from_account_df
 
 # Initialize handlers
 db_handler = Config.DB_HANDLER
-auth = GoogleAuth()
 
 # Set page config
 st.set_page_config(layout="wide", page_title="Net Worth Simulator")
@@ -59,14 +59,22 @@ st.title(
     + (" :money_with_wings:" if Config.is_prod() else " :dollar:")
 )
 
-user_info = auth.login_button()
-
-if not user_info:
-    st.warning("Please log in to access the net worth simulator.")
+session = current_session()
+if not session["user_id"]:
+    st.warning(signed_out_message(session))
     st.stop()
 
-user_id, user_email, user_name = user_info
-db_handler.get_or_create_user(user_id, user_email, user_name)
+user_id = session["user_id"]
+user_email = session["email"]
+user_name = display_name(session)
+try:
+    db_handler.get_or_create_user(user_id, user_email, user_name)
+except ProfileEmailTaken:
+    st.error(
+        "An existing profile already uses this sign-in email. "
+        "Those records have not been moved to this sign-in yet."
+    )
+    st.stop()
 
 if "import_success_msg" in st.session_state:
     st.success(st.session_state.pop("import_success_msg"))
@@ -420,10 +428,6 @@ def load_saved_reports():
 # Sidebar for managing saved simulations
 with st.sidebar:
     st.write(f"Welcome, {user_name}!")
-    
-    if st.button("Logout"):
-        auth.logout()
-    
     st.divider()
     
     # Save current simulation section

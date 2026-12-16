@@ -15,6 +15,7 @@ import http
 import os
 import queue
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -28,6 +29,9 @@ import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = Path(__file__).resolve().parent / "homepage.py"
+_SRC = Path(__file__).resolve().parent
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
 _HOST = "127.0.0.1"
 _PORT = 8501
 _START_TIMEOUT_S = 90
@@ -154,7 +158,35 @@ def _header_value(value) -> str:
     return value
 
 
-def _forward_headers(scope) -> list[tuple[str, str]]:
+def _strip_before_upstream(name: bytes) -> bool:
+    """Drop identity tokens and any client-supplied viewer id."""
+    return name in (b"x-cursor-identity", b"x-cursor-identity-v2") or name.startswith(
+        b"x-networth-viewer-"
+    )
+
+
+def _identity_headers(scope) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for key, value in scope.get("headers") or []:
+        lower = _header_name(key)
+        if lower in (b"x-cursor-identity", b"x-cursor-identity-v2"):
+            found[lower.decode("latin1")] = _header_value(value)
+    return found
+
+
+def _viewer_headers_for_scope(scope) -> list[tuple[str, str]]:
+    identity = _identity_headers(scope)
+    if not identity:
+        return []
+    try:
+        from utils.viewer import upstream_viewer_headers
+
+        return upstream_viewer_headers(identity)
+    except Exception:
+        return []
+
+
+def _forward_headers(scope, include_viewer: bool = False) -> list[tuple[str, str]]:
     headers = []
     for key, value in scope.get("headers") or []:
         lower = _header_name(key)
@@ -162,12 +194,16 @@ def _forward_headers(scope) -> list[tuple[str, str]]:
             continue
         if lower.startswith(b"sec-websocket"):
             continue
+        if _strip_before_upstream(lower):
+            continue
         headers.append((_header_value(key), _header_value(value)))
     # The browser Origin is the public site. Streamlit compares it with Host,
     # which on this hop is the loopback server, so send a matching loopback origin.
     # Do not set Host. httpx and websockets already send the loopback host,
     # and a second Host header makes the websocket handshake fail.
     headers.append(("Origin", f"http://{_HOST}:{_PORT}"))
+    if include_viewer:
+        headers.extend(_viewer_headers_for_scope(scope))
     return headers
 
 
@@ -194,8 +230,8 @@ def _response_header_pairs(response) -> list[tuple[bytes, bytes]]:
 
 # Host env names for the same secrets.toml fields the app already reads.
 # client_id, client_secret, and server_metadata_url are written both in [auth]
-# (the default provider, st.login() with no name) and in [auth.google].
-# st.login("google") ignores the flat client fields and reads [auth.google].
+# and in [auth.google]. The named Google provider reads [auth.google].
+# The hosted dashboard does not start that provider.
 _SECRET_ENV = {
     ("supabase", "url"): "SUPABASE_URL",
     ("supabase", "key"): "SUPABASE_KEY",
@@ -375,8 +411,8 @@ def materialize_secrets(
     provider = _google_provider_from_env(env)
     path = _secrets_write_path(root, fallback_dir)
     if path is None:
-        # A previous process may have written flat [auth] only. st.login("google")
-        # still fails until [auth.google] exists. A Streamlit Cloud redirect is
+        # A previous process may have written flat [auth] only. The named Google
+        # provider still needs [auth.google]. A Streamlit Cloud redirect is
         # replaced; every other value stays as it was.
         project = root / ".streamlit" / "secrets.toml"
         if project.is_file():
@@ -475,6 +511,8 @@ def _bridge_websocket(environ, client) -> bool:
             continue
         if key.startswith(b"sec-websocket") or key in (b"cookie",):
             lines.append(f"{key.decode('latin1')}: {value.decode('latin1')}")
+    for key, value in _viewer_headers_for_scope(scope):
+        lines.append(f"{key}: {value}")
     upstream = socket.create_connection((_HOST, _PORT), timeout=30)
     try:
         upstream.settimeout(30)
@@ -586,10 +624,16 @@ def _frame_messages(messages: list) -> bytes:
     return bytes(out)
 
 
-def _upstream_headers(cookie: str) -> dict[str, str]:
+def _upstream_headers(
+    cookie: str, viewer_headers: list[tuple[str, str]] | None = None
+) -> dict[str, str]:
     headers = {"Origin": f"http://{_HOST}:{_PORT}"}
     if cookie:
         headers["Cookie"] = cookie
+    for key, value in viewer_headers or []:
+        if "\r" in key or "\n" in key or "\r" in value or "\n" in value:
+            continue
+        headers[key] = value
     return headers
 
 
@@ -602,13 +646,18 @@ def _message_size(message) -> int:
 class _UpstreamBridge:
     """One local Streamlit websocket, fed by ordinary HTTP requests."""
 
-    def __init__(self, protocols: list[str], cookie: str = "") -> None:
+    def __init__(
+        self,
+        protocols: list[str],
+        cookie: str = "",
+        viewer_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
         from websockets.sync.client import connect
 
         self.ws = connect(
             f"ws://{_HOST}:{_PORT}/_stcore/stream",
             subprotocols=protocols or ["streamlit"],
-            additional_headers=_upstream_headers(cookie),
+            additional_headers=_upstream_headers(cookie, viewer_headers),
             open_timeout=10,
             max_size=None,
         )
@@ -756,6 +805,7 @@ def _bridge_http(environ, start_response):
             bridge = _UpstreamBridge(
                 _bridge_protocols(body),
                 str(environ.get("HTTP_COOKIE", "")),
+                _viewer_headers_for_scope(_scope_from_environ(environ)),
             )
         except Exception:
             return _plain(start_response, "502 Bad Gateway", b"")
@@ -802,6 +852,14 @@ def _inject_stream_polyfill(payload: bytes, content_type: str) -> bytes:
     return payload[:at] + _POLYFILL + payload[at:]
 
 
+def _session_document(path: str) -> bool:
+    return not (
+        path.startswith("/_stcore")
+        or path.startswith("/static")
+        or path.startswith("/component")
+    )
+
+
 def _http(environ, start_response):
     ensure_streamlit()
     scope = _scope_from_environ(environ)
@@ -816,7 +874,9 @@ def _http(environ, start_response):
             scope["method"],
             _upstream_url(scope, "http"),
             content=body,
-            headers=_forward_headers(scope),
+            headers=_forward_headers(
+                scope, include_viewer=_session_document(scope["path"])
+            ),
         )
     content_type = response.headers.get("content-type", "")
     payload = _inject_stream_polyfill(response.content, content_type)
@@ -828,6 +888,11 @@ def _http(environ, start_response):
         (key.decode("latin1"), value.decode("latin1"))
         for key, value in _response_header_pairs(response)
     ]
+    if _session_document(scope["path"]):
+        headers = [
+            (key, value) for key, value in headers if key.lower() != "cache-control"
+        ]
+        headers.append(("cache-control", "private, no-store"))
     headers.append(("content-length", str(len(payload))))
     start_response(f"{response.status_code} {phrase}", headers)
     return [payload]
