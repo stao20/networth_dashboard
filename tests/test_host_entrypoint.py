@@ -1,6 +1,7 @@
 """The host entrypoint is a WSGI app in front of the Streamlit dashboard."""
 
 import ast
+import io
 import socket
 import threading
 import time
@@ -68,6 +69,40 @@ def test_wsgi_app_proxies_homepage():
         response = client.get("/")
     assert response.status_code == 200
     assert "streamlit" in response.text.lower()
+    assert "/_stcore/http-bridge/open" in response.text
+
+
+def _bridge_call(path, body=b"", headers=None):
+    captured = {}
+
+    def start_response(status, response_headers):
+        captured["status"] = status
+        captured["headers"] = response_headers
+
+    environ = {
+        "PATH_INFO": path,
+        "QUERY_STRING": "",
+        "REQUEST_METHOD": "POST",
+        "CONTENT_LENGTH": str(len(body)),
+        "wsgi.input": io.BytesIO(body),
+    }
+    for name, value in (headers or {}).items():
+        environ["HTTP_" + name.upper().replace("-", "_")] = value
+    payload = b"".join(app(environ, start_response))
+    return captured["status"], payload
+
+
+@pytest.mark.skipif(not _port_open(), reason="dashboard is not listening")
+def test_http_bridge_opens_upstream_websocket():
+    status, payload = _bridge_call("/_stcore/http-bridge/open", b"streamlit")
+    assert status.startswith("200"), status
+    bridge_id = payload.decode().strip()
+    assert bridge_id
+    closed, _ = _bridge_call(
+        "/_stcore/http-bridge/close",
+        headers={"X-Bridge-Id": bridge_id},
+    )
+    assert closed.startswith("204")
 
 
 @pytest.mark.skipif(not _port_open(), reason="dashboard is not listening")

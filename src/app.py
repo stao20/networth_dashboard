@@ -2,8 +2,8 @@
 
 The pages stay the Streamlit app started from ``src/homepage.py``. This module
 exposes the WSGI ``app`` the host loads. Ordinary requests are forwarded to the
-local Streamlit server. A browser websocket is bridged on the raw connection
-socket the host provides, because that is the handshake the platform tunnels.
+local Streamlit server. The host answers ``/_stcore/stream`` as a normal HTTP
+request, so the page shell carries the stream over same-origin HTTP instead.
 """
 
 from __future__ import annotations
@@ -13,10 +13,12 @@ import hashlib
 import hmac
 import http
 import os
+import queue
 import socket
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -385,6 +387,232 @@ def _bridge_websocket(environ, client) -> bool:
             pass
 
 
+_BRIDGE_PREFIX = "/_stcore/http-bridge/"
+_bridges: dict[str, "_UpstreamBridge"] = {}
+_bridges_lock = threading.Lock()
+_POLYFILL = b"""<script>(function(){
+var Native=window.WebSocket;
+function S(url,protocols){
+if(String(url).indexOf("_stcore/stream")<0){return new Native(url,protocols);}
+var self=this,listeners={open:[],message:[],close:[],error:[]};
+self.readyState=0;self.binaryType="blob";self.protocol="streamlit";self.url=String(url);
+self.bufferedAmount=0;self.extensions="";self.onopen=self.onmessage=self.onclose=self.onerror=null;
+function emit(type,ev){var h=self["on"+type];if(typeof h==="function")h.call(self,ev);(listeners[type]||[]).forEach(function(fn){fn.call(self,ev);});}
+self.addEventListener=function(t,fn){(listeners[t]=listeners[t]||[]).push(fn);};
+self.removeEventListener=function(t,fn){listeners[t]=(listeners[t]||[]).filter(function(f){return f!==fn;});};
+var id=null,closed=false;
+function pump(){
+if(closed||!id)return;
+fetch("/_stcore/http-bridge/recv",{method:"POST",headers:{"X-Bridge-Id":id}})
+.then(function(r){if(!r.ok)throw new Error("recv");return r.arrayBuffer().then(function(buf){
+var view=new DataView(buf),o=0;
+while(o+5<=buf.byteLength){var kind=view.getUint8(o),n=view.getUint32(o+1);o+=5;var slice=buf.slice(o,o+n);o+=n;
+var data=kind===1?new TextDecoder().decode(slice):(self.binaryType==="arraybuffer"?slice:new Blob([slice]));
+emit("message",{data:data,type:"message"});} 
+if(r.headers.get("x-bridge-closed")==="1"){closed=true;self.readyState=3;emit("close",{type:"close",code:1000,reason:"",wasClean:true});return;}
+pump();});})
+.catch(function(){if(closed)return;closed=true;self.readyState=3;emit("error",{type:"error"});emit("close",{type:"close",code:1006,reason:"",wasClean:false});});
+}
+var proto=Array.isArray(protocols)?protocols.join(","):(protocols||"streamlit");
+fetch("/_stcore/http-bridge/open",{method:"POST",headers:{"content-type":"text/plain"},body:proto})
+.then(function(r){if(!r.ok)throw new Error("open");return r.text();})
+.then(function(text){id=text.trim();self.readyState=1;emit("open",{type:"open"});pump();})
+.catch(function(){self.readyState=3;emit("error",{type:"error"});emit("close",{type:"close",code:1006,reason:"",wasClean:false});});
+self.send=function(data){
+if(self.readyState!==1||!id)return;
+var body=data,flag="0";
+if(typeof data==="string"){body=new TextEncoder().encode(data);flag="1";}
+else if(data instanceof ArrayBuffer){body=new Uint8Array(data);}
+else if(ArrayBuffer.isView(data)){body=new Uint8Array(data.buffer,data.byteOffset,data.byteLength);}
+fetch("/_stcore/http-bridge/send",{method:"POST",headers:{"X-Bridge-Id":id,"X-Bridge-Text":flag},body:body});
+};
+self.close=function(){closed=true;self.readyState=3;if(id)fetch("/_stcore/http-bridge/close",{method:"POST",headers:{"X-Bridge-Id":id}});emit("close",{type:"close",code:1000,reason:"",wasClean:true});};
+}
+S.CONNECTING=0;S.OPEN=1;S.CLOSING=2;S.CLOSED=3;
+window.WebSocket=S;
+})();</script>"""
+
+
+def _frame_messages(messages: list) -> bytes:
+    out = bytearray()
+    for message in messages:
+        if isinstance(message, str):
+            raw = message.encode("utf-8")
+            kind = 1
+        else:
+            raw = bytes(message)
+            kind = 0
+        out.append(kind)
+        out += len(raw).to_bytes(4, "big")
+        out += raw
+    return bytes(out)
+
+
+class _UpstreamBridge:
+    """One local Streamlit websocket, fed by ordinary HTTP requests."""
+
+    def __init__(self, protocols: list[str]) -> None:
+        from websockets.sync.client import connect
+
+        self.ws = connect(
+            f"ws://{_HOST}:{_PORT}/_stcore/stream",
+            subprotocols=protocols or ["streamlit"],
+            additional_headers={"Origin": f"http://{_HOST}:{_PORT}"},
+            open_timeout=10,
+            max_size=None,
+        )
+        self.queue: queue.Queue = queue.Queue()
+        self._send_lock = threading.Lock()
+        threading.Thread(target=self._read, name="stream-bridge", daemon=True).start()
+
+    def _read(self) -> None:
+        try:
+            while True:
+                self.queue.put(self.ws.recv())
+        except Exception:
+            self.queue.put(None)
+
+    def send(self, payload: bytes, text: bool) -> None:
+        with self._send_lock:
+            if text:
+                self.ws.send(payload.decode("utf-8"))
+            else:
+                self.ws.send(payload)
+
+    def recv_batch(self, timeout: float) -> list | None:
+        try:
+            first = self.queue.get(timeout=timeout)
+        except queue.Empty:
+            return []
+        if first is None:
+            return None
+        messages = [first]
+        while True:
+            try:
+                nxt = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            if nxt is None:
+                break
+            messages.append(nxt)
+        return messages
+
+    def close(self) -> None:
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+def _bridge_protocols(body: bytes) -> list[str]:
+    text = body.decode("utf-8", "replace")
+    protocols = [part.strip() for part in text.split(",") if part.strip()]
+    return protocols or ["streamlit"]
+
+
+def _remember_bridge(bridge: _UpstreamBridge) -> str:
+    bridge_id = uuid.uuid4().hex
+    with _bridges_lock:
+        if len(_bridges) >= 40:
+            oldest = next(iter(_bridges))
+            _bridges.pop(oldest).close()
+        _bridges[bridge_id] = bridge
+    return bridge_id
+
+
+def _take_bridge(bridge_id: str) -> _UpstreamBridge | None:
+    with _bridges_lock:
+        return _bridges.get(bridge_id)
+
+
+def _drop_bridge(bridge_id: str) -> None:
+    with _bridges_lock:
+        bridge = _bridges.pop(bridge_id, None)
+    if bridge is not None:
+        bridge.close()
+
+
+def _plain(start_response, status: str, body: bytes, extra: list | None = None):
+    extra = extra or []
+    headers = [
+        ("cache-control", "no-store"),
+        ("content-length", str(len(body))),
+    ]
+    if not any(name.lower() == "content-type" for name, _ in extra):
+        headers.insert(0, ("content-type", "text/plain; charset=utf-8"))
+    headers.extend(extra)
+    start_response(status, headers)
+    return [body]
+
+
+def _bridge_http(environ, start_response):
+    ensure_streamlit()
+    path = environ.get("PATH_INFO") or ""
+    action = path[len(_BRIDGE_PREFIX) :].strip("/")
+    length_raw = environ.get("CONTENT_LENGTH") or "0"
+    try:
+        length = int(length_raw)
+    except ValueError:
+        length = 0
+    body = environ["wsgi.input"].read(length) if length else b""
+    if action == "open":
+        try:
+            bridge = _UpstreamBridge(_bridge_protocols(body))
+        except Exception:
+            return _plain(start_response, "502 Bad Gateway", b"")
+        return _plain(start_response, "200 OK", _remember_bridge(bridge).encode())
+    bridge_id = ""
+    for key, value in environ.items():
+        if key == "HTTP_X_BRIDGE_ID":
+            bridge_id = str(value)
+            break
+    bridge = _take_bridge(bridge_id)
+    if bridge is None:
+        return _plain(start_response, "404 Not Found", b"")
+    if action == "close":
+        _drop_bridge(bridge_id)
+        return _plain(start_response, "204 No Content", b"")
+    if action == "send":
+        text = str(environ.get("HTTP_X_BRIDGE_TEXT", "")) == "1"
+        try:
+            bridge.send(body, text)
+        except Exception:
+            _drop_bridge(bridge_id)
+            return _plain(start_response, "502 Bad Gateway", b"")
+        return _plain(start_response, "204 No Content", b"")
+    if action == "recv":
+        batch = bridge.recv_batch(20)
+        if batch is None:
+            _drop_bridge(bridge_id)
+            return _plain(
+                start_response,
+                "200 OK",
+                b"",
+                [("x-bridge-closed", "1"), ("content-type", "application/octet-stream")],
+            )
+        payload = _frame_messages(batch)
+        return _plain(
+            start_response,
+            "200 OK",
+            payload,
+            [("content-type", "application/octet-stream")],
+        )
+    return _plain(start_response, "404 Not Found", b"")
+
+
+def _inject_stream_polyfill(payload: bytes, content_type: str) -> bytes:
+    if "text/html" not in content_type.lower():
+        return payload
+    if b"/_stcore/http-bridge/open" in payload:
+        return payload
+    marker = b"<head>"
+    index = payload.lower().find(marker)
+    if index < 0:
+        return payload
+    at = index + len(marker)
+    return payload[:at] + _POLYFILL + payload[at:]
+
+
 def _http(environ, start_response):
     ensure_streamlit()
     scope = _scope_from_environ(environ)
@@ -401,7 +629,8 @@ def _http(environ, start_response):
             content=body,
             headers=_forward_headers(scope),
         )
-    payload = response.content
+    content_type = response.headers.get("content-type", "")
+    payload = _inject_stream_polyfill(response.content, content_type)
     try:
         phrase = http.HTTPStatus(response.status_code).phrase
     except ValueError:
@@ -417,6 +646,9 @@ def _http(environ, start_response):
 
 def app(environ, start_response):
     """WSGI entrypoint. The host tunnels a websocket once 101 is written."""
+    path = environ.get("PATH_INFO") or "/"
+    if path.startswith(_BRIDGE_PREFIX):
+        return _bridge_http(environ, start_response)
     if _environ_is_websocket(environ):
         client = _connection_socket(environ)
         if client is not None and _bridge_websocket(environ, client):
