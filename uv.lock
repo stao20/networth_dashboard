@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.13"
 
 [[package]]
@@ -517,6 +517,7 @@ dependencies = [
     { name = "requests" },
     { name = "streamlit" },
     { name = "supabase" },
+    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
@@ -537,6 +538,7 @@ requires-dist = [
     { name = "requests", specifier = ">=2.32.0" },
     { name = "streamlit", specifier = ">=1.45.0" },
     { name = "supabase", specifier = ">=2.13.0" },
+    { name = "websockets", specifier = ">=14.0" },
 ]
 
 [package.metadata.requires-dev]
