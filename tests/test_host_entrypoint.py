@@ -1,6 +1,8 @@
-"""The host entrypoint is an ASGI app in front of the Streamlit dashboard."""
+"""The host entrypoint is a WSGI app in front of the Streamlit dashboard."""
 
 import ast
+import socket
+import threading
 import time
 from pathlib import Path
 
@@ -60,17 +62,46 @@ def test_module_exports_top_level_app():
 
 
 @pytest.mark.skipif(not _port_open(), reason="dashboard is not listening")
-def test_asgi_app_proxies_homepage():
-    import anyio
-
-    async def _get():
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            return await client.get("/")
-
-    response = anyio.run(_get)
+def test_wsgi_app_proxies_homepage():
+    transport = httpx.WSGITransport(app=app)
+    with httpx.Client(transport=transport, base_url="http://test") as client:
+        response = client.get("/")
     assert response.status_code == 200
     assert "streamlit" in response.text.lower()
+
+
+@pytest.mark.skipif(not _port_open(), reason="dashboard is not listening")
+def test_wsgi_websocket_bridge_returns_switching_protocols():
+    client, server = socket.socketpair()
+    client.settimeout(8)
+    environ = {
+        "PATH_INFO": "/_stcore/stream",
+        "QUERY_STRING": "",
+        "REQUEST_METHOD": "GET",
+        "HTTP_UPGRADE": "websocket",
+        "HTTP_CONNECTION": "Upgrade",
+        "HTTP_SEC_WEBSOCKET_KEY": "dGhlIHNhbXBsZSBub25jZQ==",
+        "HTTP_SEC_WEBSOCKET_VERSION": "13",
+        "HTTP_SEC_WEBSOCKET_PROTOCOL": "streamlit",
+        "wsgi.input": None,
+        "werkzeug.socket": server,
+    }
+
+    def _start_response(status, headers):
+        raise AssertionError(f"websocket bridge used HTTP {status}")
+
+    worker = threading.Thread(target=lambda: app(environ, _start_response), daemon=True)
+    worker.start()
+    data = b""
+    try:
+        while b"\r\n\r\n" not in data:
+            data += client.recv(4096)
+    finally:
+        client.close()
+    worker.join(timeout=8)
+    status_line = data.split(b"\r\n", 1)[0]
+    assert status_line.startswith(b"HTTP/1.1 101")
+    assert b"streamlit" in data.lower()
 
 
 def test_response_headers_keep_every_set_cookie():
