@@ -97,13 +97,14 @@ def _run_streamlit(secrets_path: Path | None = None, port: int = _PORT) -> None:
 
 def ensure_streamlit() -> None:
     """Start the dashboard if it is not already listening."""
-    global _thread
+    global _thread, _start_error
     with _lock:
         if _port_open():
             return
         if _thread is not None and _thread.is_alive():
             pass
         else:
+            _start_error = None
             secrets_path = materialize_secrets(ROOT, os.environ)
             _thread = threading.Thread(
                 target=_run_streamlit,
@@ -135,15 +136,43 @@ def _upstream_url(scope, scheme: str) -> str:
     return url
 
 
+def _header_name(key) -> bytes:
+    if isinstance(key, str):
+        key = key.encode("latin1")
+    return key.lower()
+
+
+def _header_value(value) -> str:
+    if isinstance(value, bytes):
+        return value.decode("latin1")
+    return value
+
+
+def _scope_header(scope, name: str) -> str:
+    target = name.encode("latin1")
+    for key, value in scope.get("headers") or []:
+        if _header_name(key) == target:
+            return _header_value(value)
+    return ""
+
+
+def _is_websocket_upgrade(scope) -> bool:
+    if scope.get("type") == "websocket":
+        return True
+    upgrade = _scope_header(scope, "upgrade").lower()
+    connection = _scope_header(scope, "connection").lower()
+    return "websocket" in upgrade and "upgrade" in connection
+
+
 def _forward_headers(scope) -> list[tuple[str, str]]:
     headers = []
     for key, value in scope.get("headers") or []:
-        lower = key.lower()
+        lower = _header_name(key)
         if lower in _HOP_BY_HOP or lower in (b"origin", b"host"):
             continue
         if lower.startswith(b"sec-websocket"):
             continue
-        headers.append((key.decode("latin1"), value.decode("latin1")))
+        headers.append((_header_value(key), _header_value(value)))
     # The browser Origin is the public site. Streamlit compares it with Host,
     # which on this hop is the loopback server, so send a matching loopback origin.
     # Do not set Host. httpx and websockets already send the loopback host,
