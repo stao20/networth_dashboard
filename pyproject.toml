@@ -31,3 +31,6 @@ testpaths = ["tests"]
 
 [tool.vercel]
 entrypoint = "src.app:app"
+
+[tool.vercel.scripts]
+vercel-build = "python scripts/slim_hosted_python.py"
