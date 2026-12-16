@@ -38,8 +38,25 @@ _SEAL_FIELDS = (
     _VIEWER_STAGE,
 )
 # A private directory named for this user. Another account cannot plant the key.
+def _same_user(uid: int) -> bool:
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:
+        return True
+    return uid == getuid()
+
+
+def _user_mark() -> str:
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:
+        return "user"
+    return str(getuid())
+
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
 def _default_seal_path() -> Path:
-    directory = Path(tempfile.gettempdir()) / f"networth-viewer-{os.getuid()}"
+    directory = Path(tempfile.gettempdir()) / f"networth-viewer-{_user_mark()}"
     return directory / "seal"
 
 
@@ -54,7 +71,7 @@ def _owned_private_dir(directory: Path) -> bool:
     return (
         stat.S_ISDIR(info.st_mode)
         and not stat.S_ISLNK(info.st_mode)
-        and info.st_uid == os.getuid()
+        and _same_user(info.st_uid)
         and (info.st_mode & 0o077) == 0
     )
 
@@ -74,14 +91,14 @@ def _prepare_seal_dir(path: Path) -> bool:
 
 def _read_owned_seal(path: Path) -> bytes | None:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
     except OSError:
         return None
     try:
         info = os.fstat(fd)
         if (
             not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
+            or not _same_user(info.st_uid)
             or info.st_mode & 0o077
             or info.st_size != 32
         ):
@@ -104,7 +121,7 @@ def _read_seal_key() -> bytes:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         fd = os.open(
-            tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600
+            tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _NOFOLLOW, 0o600
         )
         try:
             if os.write(fd, key) != len(key):
