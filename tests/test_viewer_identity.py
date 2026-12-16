@@ -1,13 +1,13 @@
 """The stored Supabase id is the verified Grok Build viewer sub."""
 
 from pathlib import Path
-from urllib.parse import quote
 
 from utils.auth import current_session
 from utils.db import is_email_conflict, stored_profile
 from utils.viewer import (
     close_verifier,
     encode_viewer_headers,
+    node_binary,
     storage_session,
     verify_identity_headers,
     viewer_from_injected_headers,
@@ -71,18 +71,10 @@ def test_email_conflict_detector_ignores_other_errors():
     assert not is_email_conflict(RuntimeError("23505 users_pkey"))
 
 
-def test_hosted_session_uses_injected_sub_only(monkeypatch):
+def test_hosted_session_uses_sealed_viewer_only(monkeypatch):
     monkeypatch.setenv("CURSOR_APP_ID", "app-test")
-    monkeypatch.setattr(
-        "utils.auth._request_headers",
-        lambda: {
-            "x-networth-viewer-sub": quote("user:100", safe=""),
-            "x-networth-viewer-email": quote("person@example.com", safe=""),
-            "x-networth-viewer-name": quote("Ada", safe=""),
-            "x-networth-viewer-kind": "person",
-            "x-networth-viewer-stage": "production",
-        },
-    )
+    sealed = dict(encode_viewer_headers(_person()))
+    monkeypatch.setattr("utils.auth._request_headers", lambda: sealed)
 
     def boom(_headers):
         raise AssertionError("injected viewer must not be verified again")
@@ -90,7 +82,45 @@ def test_hosted_session_uses_injected_sub_only(monkeypatch):
     monkeypatch.setattr("utils.auth.verify_identity_headers", boom)
     session = current_session()
     assert session["user_id"] == "user:100"
-    assert session["name"] == "Ada"
+    assert session["name"] == "Person"
+
+
+def test_unsigned_viewer_header_cannot_choose_an_id(monkeypatch):
+    monkeypatch.delenv("CURSOR_APP_ID", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.setattr(
+        "utils.auth._request_headers",
+        lambda: {
+            "x-networth-viewer-sub": "user%3A999",
+            "x-networth-viewer-kind": "person",
+            "x-networth-viewer-stage": "production",
+        },
+    )
+    monkeypatch.setattr(
+        "utils.auth.verify_identity_headers",
+        lambda _headers: _person("user:100"),
+    )
+    assert current_session()["user_id"] == "user:100"
+
+
+def test_unsigned_viewer_header_stays_signed_out_when_hosted(monkeypatch):
+    monkeypatch.setenv("CURSOR_APP_ID", "app-test")
+    monkeypatch.setattr(
+        "utils.auth._request_headers",
+        lambda: {"x-networth-viewer-sub": "user%3A999", "x-networth-viewer-kind": "person"},
+    )
+
+    def boom(_headers):
+        raise AssertionError("a forged header must not be verified as a token")
+
+    monkeypatch.setattr("utils.auth.verify_identity_headers", boom)
+    assert current_session()["user_id"] is None
+
+
+def test_node_runtime_is_packaged():
+    import nodejs_wheel.executable  # noqa: F401
+
+    assert node_binary()
 
 
 def test_hosted_without_header_does_not_invent_a_viewer(monkeypatch):

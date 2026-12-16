@@ -6,9 +6,12 @@ reimplement it. It also never returns the raw token.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import queue
+import secrets
 import shutil
 import subprocess
 import threading
@@ -24,6 +27,16 @@ _VIEWER_EMAIL = "x-networth-viewer-email"
 _VIEWER_NAME = "x-networth-viewer-name"
 _VIEWER_KIND = "x-networth-viewer-kind"
 _VIEWER_STAGE = "x-networth-viewer-stage"
+_VIEWER_MAC = "x-networth-viewer-mac"
+_SEAL_FIELDS = (
+    _VIEWER_SUB,
+    _VIEWER_EMAIL,
+    _VIEWER_NAME,
+    _VIEWER_KIND,
+    _VIEWER_STAGE,
+)
+# Same process as Streamlit. A client that opens Streamlit directly does not know it.
+_SEAL_KEY = secrets.token_bytes(32)
 
 
 def hosted_runtime() -> bool:
@@ -33,10 +46,7 @@ def hosted_runtime() -> bool:
     return bool(app_id or vercel)
 
 
-def node_binary() -> str | None:
-    found = shutil.which("node")
-    if found:
-        return found
+def _bundled_node() -> str | None:
     try:
         from nodejs_wheel.executable import ROOT_DIR
     except ImportError:
@@ -45,6 +55,14 @@ def node_binary() -> str | None:
     name = "node.exe" if os.name == "nt" else "node"
     candidate = os.path.join(bin_dir, name)
     return candidate if os.path.isfile(candidate) else None
+
+
+def node_binary() -> str | None:
+    """Node used to run the identity helper. The wheel is the hosted copy."""
+    bundled = _bundled_node()
+    if bundled:
+        return bundled
+    return shutil.which("node")
 
 
 def _public_view(data: object) -> dict:
@@ -187,8 +205,13 @@ def storage_session(viewer: Mapping) -> dict:
     return {"user_id": sub, "email": email, "name": name, "reason": "ok"}
 
 
+def _seal(pairs: list[tuple[str, str]]) -> str:
+    payload = "\n".join(f"{key}={value}" for key, value in pairs).encode()
+    return hmac.new(_SEAL_KEY, payload, hashlib.sha256).hexdigest()
+
+
 def encode_viewer_headers(viewer: Mapping) -> list[tuple[str, str]]:
-    """Loopback-only headers. Values are quoted and the token is omitted."""
+    """Loopback-only headers. Values are quoted, sealed, and omit the token."""
     if not viewer or viewer.get("verified") is not True:
         return []
     sub = viewer.get("sub")
@@ -198,17 +221,23 @@ def encode_viewer_headers(viewer: Mapping) -> list[tuple[str, str]]:
     name = viewer.get("name") if isinstance(viewer.get("name"), str) else ""
     kind = viewer.get("kind") if isinstance(viewer.get("kind"), str) else ""
     stage = "preview" if viewer.get("stage") == "preview" else "production"
-    return [
+    pairs = [
         (_VIEWER_SUB, quote(sub, safe="")),
         (_VIEWER_EMAIL, quote(email, safe="")),
         (_VIEWER_NAME, quote(name, safe="")),
         (_VIEWER_KIND, quote(kind, safe="")),
         (_VIEWER_STAGE, stage),
     ]
+    return [*pairs, (_VIEWER_MAC, _seal(pairs))]
 
 
 def viewer_from_injected_headers(headers: Mapping[str, str]) -> dict:
+    """Accept viewer headers only when this process sealed them."""
     lowered = {str(key).lower(): str(value) for key, value in headers.items()}
+    pairs = [(name, lowered.get(name, "")) for name in _SEAL_FIELDS]
+    given = lowered.get(_VIEWER_MAC, "")
+    if not given or not hmac.compare_digest(given, _seal(pairs)):
+        return {"verified": False, "reason": "bad_seal"}
     sub = unquote(lowered.get(_VIEWER_SUB, ""))
     if not sub:
         return {"verified": False, "reason": "missing_header"}

@@ -12,6 +12,7 @@ dependencies = [
     "supabase>=2.13.0",
     "requests>=2.32.0",
     "websockets>=14.0",
+    "nodejs-wheel>=24.19.0",
 ]
 
 [dependency-groups]

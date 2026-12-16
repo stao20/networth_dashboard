@@ -25,10 +25,16 @@ def _request_headers() -> dict[str, str]:
 
 
 def current_session() -> dict:
-    """Return the viewer id to store, or no id when the viewer is not a person."""
+    """Return the viewer id to store, or no id when the viewer is not a person.
+
+    Injected viewer headers count only when this process sealed them. A client
+    that opens Streamlit directly cannot choose the id.
+    """
     headers = _request_headers()
     if headers.get("x-networth-viewer-sub"):
-        return storage_session(viewer_from_injected_headers(headers))
+        session = storage_session(viewer_from_injected_headers(headers))
+        if session["user_id"] is not None or hosted_runtime():
+            return session
     if hosted_runtime():
         return storage_session({"verified": False, "reason": "missing_header"})
     return storage_session(verify_identity_headers({}))
