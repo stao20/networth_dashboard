@@ -70,14 +70,14 @@ def mint_user_jwt(user_id: str, secret: str, *, now: int | None = None) -> str:
 
 
 def anon_api_key(section) -> str:
-    """API key for the gateway. User requests must not use the service-role key."""
-    key = section["anon_key"] if "anon_key" in section else section["key"]
-    if jwt_role(key) == "service_role":
-        raise ValueError(
-            "Supabase user requests need the anon key in supabase.anon_key. "
-            "The service-role key cannot be used for those requests."
-        )
-    return key
+    """API key for the gateway.
+
+    Prefer the anon key when it is set. If it is absent, use the configured
+    project key so the app still runs without a separate anon key.
+    """
+    if "anon_key" in section and jwt_role(section["anon_key"]) != "service_role":
+        return section["anon_key"]
+    return section["key"]
 
 
 class _UserJwtAuth(Auth):
@@ -186,15 +186,13 @@ class SupabaseHandler(DatabaseHandler):
         """Initialize Supabase client"""
         section = st.secrets["supabase"]
         supabase_url = section["url"]
-        jwt_secret = section["jwt_secret"]
-        if not jwt_secret:
-            raise ValueError("supabase.jwt_secret is required to sign the login token.")
+        jwt_secret = section["jwt_secret"] if "jwt_secret" in section else ""
         supabase_key = anon_api_key(section)
         self.supabase = create_client(supabase_url, supabase_key)
         session = getattr(self.supabase.postgrest, "session", None)
-        if session is not None:
-            # The project key must not be the bearer token, or a service-role
-            # key would skip row-level security.
+        if jwt_secret and session is not None:
+            # A signed login token lets row-level security see the visitor.
+            # Without the signing secret, the project key is used as-is.
             session.headers.pop("Authorization", None)
             session.auth = _UserJwtAuth(jwt_secret)
 

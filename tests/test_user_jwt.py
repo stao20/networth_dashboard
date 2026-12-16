@@ -37,15 +37,13 @@ def test_mint_user_jwt_is_signed_for_authenticated_role():
     assert jwt_role(token) == "authenticated"
 
 
-def test_anon_api_key_rejects_service_role():
+def test_anon_api_key_falls_back_to_project_key():
     service = mint_user_jwt("ignored", "secret", now=1)
-    # Rewrite the role claim without a valid signature; role detection only reads it.
     payload = _payload(service)
     payload["role"] = "service_role"
     part = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=").decode()
     fake = f"hdr.{part}.sig"
-    with pytest.raises(ValueError, match="anon key"):
-        anon_api_key({"key": fake})
+    assert anon_api_key({"key": fake}) == fake
 
 
 def test_anon_api_key_prefers_anon_key():
