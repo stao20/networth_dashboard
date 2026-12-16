@@ -5,6 +5,7 @@ import io
 import socket
 import threading
 import time
+import tomllib
 from pathlib import Path
 
 import httpx
@@ -223,6 +224,122 @@ def test_cookie_secret_is_stable_across_instances(tmp_path):
     assert first is not None and second is not None
     assert "cookie_secret" in first.read_text()
     assert first.read_text() == second.read_text()
+
+
+_GOOGLE_ENV = {
+    "STREAMLIT_AUTH_CLIENT_ID": "client-id",
+    "STREAMLIT_AUTH_CLIENT_SECRET": 'sec"ret\\value',
+    "STREAMLIT_AUTH_REDIRECT_URI": "https://example.test/oauth2callback",
+    "STREAMLIT_AUTH_SERVER_METADATA_URL": (
+        "https://accounts.google.com/.well-known/openid-configuration"
+    ),
+    "STREAMLIT_AUTH_COOKIE_SECRET": "cookie-secret",
+}
+
+
+def test_google_login_reads_named_provider_section(tmp_path):
+    """st.login(\"google\") requires [auth.google], not only flat [auth] keys."""
+    path = materialize_secrets(tmp_path / "app", _GOOGLE_ENV)
+    assert path is not None
+    parsed = tomllib.loads(path.read_text())
+    auth = parsed["auth"]
+    google = auth["google"]
+    assert auth["redirect_uri"] == _GOOGLE_ENV["STREAMLIT_AUTH_REDIRECT_URI"]
+    assert auth["cookie_secret"] == "cookie-secret"
+    assert google["client_id"] == "client-id"
+    assert google["client_secret"] == 'sec"ret\\value'
+    assert google["server_metadata_url"] == _GOOGLE_ENV["STREAMLIT_AUTH_SERVER_METADATA_URL"]
+    assert "redirect_uri" not in google
+    assert "cookie_secret" not in google
+    assert "providers" not in auth
+
+
+def test_existing_flat_auth_gains_google_provider_once(tmp_path):
+    root = tmp_path / "app"
+    secrets = root / ".streamlit" / "secrets.toml"
+    secrets.parent.mkdir(parents=True)
+    secrets.write_text(
+        "\n".join(
+            [
+                "[supabase]",
+                'url = "https://example.supabase.co"',
+                "",
+                "[auth]",
+                'redirect_uri = "https://example.test/oauth2callback"',
+                'cookie_secret = "already-set"',
+                'client_id = "flat-id"',
+                'client_secret = "flat-secret"',
+                (
+                    "server_metadata_url = "
+                    '"https://accounts.google.com/.well-known/openid-configuration"'
+                ),
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert materialize_secrets(root, _GOOGLE_ENV) is None
+    assert materialize_secrets(root, _GOOGLE_ENV) is None
+    parsed = tomllib.loads(secrets.read_text())
+    assert parsed["supabase"]["url"] == "https://example.supabase.co"
+    assert parsed["auth"]["client_id"] == "flat-id"
+    assert parsed["auth"]["cookie_secret"] == "already-set"
+    assert parsed["auth"]["google"]["client_id"] == "client-id"
+    assert secrets.read_text().count("[auth.google]") == 1
+
+
+def test_unreadable_secrets_file_is_left_unchanged(tmp_path):
+    root = tmp_path / "app"
+    secrets = root / ".streamlit" / "secrets.toml"
+    secrets.parent.mkdir(parents=True)
+    original = "this is not toml [\n"
+    secrets.write_text(original, encoding="utf-8")
+    assert materialize_secrets(root, _GOOGLE_ENV) is None
+    assert secrets.read_text(encoding="utf-8") == original
+
+
+def test_existing_google_provider_is_not_replaced(tmp_path):
+    root = tmp_path / "app"
+    secrets = root / ".streamlit" / "secrets.toml"
+    secrets.parent.mkdir(parents=True)
+    original = "\n".join(
+        [
+            "[auth]",
+            'redirect_uri = "https://example.test/oauth2callback"',
+            'cookie_secret = "cookie"',
+            "",
+            "[auth.google]",
+            'client_id = "file-id"',
+            'client_secret = "file-secret"',
+            (
+                "server_metadata_url = "
+                '"https://accounts.google.com/.well-known/openid-configuration"'
+            ),
+            "",
+        ]
+    )
+    secrets.write_text(original, encoding="utf-8")
+    assert materialize_secrets(root, _GOOGLE_ENV) is None
+    assert secrets.read_text() == original
+
+
+def test_streamlit_accepts_materialized_google_provider(tmp_path):
+    pytest.importorskip("streamlit")
+    from streamlit import config
+    from streamlit.auth_util import validate_auth_credentials
+    from streamlit.runtime.secrets import secrets_singleton
+
+    path = materialize_secrets(tmp_path / "app", _GOOGLE_ENV)
+    assert path is not None
+    previous = config.get_option("secrets.files")
+    secrets_singleton._reset()
+    config.set_option("secrets.files", [str(path)])
+    try:
+        validate_auth_credentials("google")
+        validate_auth_credentials("default")
+    finally:
+        secrets_singleton._reset()
+        config.set_option("secrets.files", previous)
 
 
 def test_secrets_use_fallback_dir_when_project_dir_is_not_writable(tmp_path):
