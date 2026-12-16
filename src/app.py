@@ -388,6 +388,9 @@ def _bridge_websocket(environ, client) -> bool:
 
 
 _BRIDGE_PREFIX = "/_stcore/http-bridge/"
+_BRIDGE_IDLE_S = 120
+_BRIDGE_LIMIT = 40
+_BRIDGE_BATCH_BYTES = 1_000_000
 _bridges: dict[str, "_UpstreamBridge"] = {}
 _bridges_lock = threading.Lock()
 _POLYFILL = b"""<script>(function(){
@@ -400,7 +403,8 @@ self.bufferedAmount=0;self.extensions="";self.onopen=self.onmessage=self.onclose
 function emit(type,ev){var h=self["on"+type];if(typeof h==="function")h.call(self,ev);(listeners[type]||[]).forEach(function(fn){fn.call(self,ev);});}
 self.addEventListener=function(t,fn){(listeners[t]=listeners[t]||[]).push(fn);};
 self.removeEventListener=function(t,fn){listeners[t]=(listeners[t]||[]).filter(function(f){return f!==fn;});};
-var id=null,closed=false;
+var id=null,closed=false,sendChain=Promise.resolve();
+function fail(){if(closed)return;closed=true;self.readyState=3;emit("error",{type:"error"});emit("close",{type:"close",code:1006,reason:"",wasClean:false});}
 function pump(){
 if(closed||!id)return;
 fetch("/_stcore/http-bridge/recv",{method:"POST",headers:{"X-Bridge-Id":id}})
@@ -411,22 +415,29 @@ var data=kind===1?new TextDecoder().decode(slice):(self.binaryType==="arraybuffe
 emit("message",{data:data,type:"message"});} 
 if(r.headers.get("x-bridge-closed")==="1"){closed=true;self.readyState=3;emit("close",{type:"close",code:1000,reason:"",wasClean:true});return;}
 pump();});})
-.catch(function(){if(closed)return;closed=true;self.readyState=3;emit("error",{type:"error"});emit("close",{type:"close",code:1006,reason:"",wasClean:false});});
+.catch(function(){fail();});
 }
 var proto=Array.isArray(protocols)?protocols.join(","):(protocols||"streamlit");
 fetch("/_stcore/http-bridge/open",{method:"POST",headers:{"content-type":"text/plain"},body:proto})
 .then(function(r){if(!r.ok)throw new Error("open");return r.text();})
-.then(function(text){id=text.trim();self.readyState=1;emit("open",{type:"open"});pump();})
-.catch(function(){self.readyState=3;emit("error",{type:"error"});emit("close",{type:"close",code:1006,reason:"",wasClean:false});});
+.then(function(text){
+id=text.trim();
+if(closed){fetch("/_stcore/http-bridge/close",{method:"POST",headers:{"X-Bridge-Id":id}});return;}
+self.readyState=1;emit("open",{type:"open"});pump();
+})
+.catch(function(){fail();});
 self.send=function(data){
-if(self.readyState!==1||!id)return;
+if(self.readyState!==1||!id||closed)return;
 var body=data,flag="0";
 if(typeof data==="string"){body=new TextEncoder().encode(data);flag="1";}
 else if(data instanceof ArrayBuffer){body=new Uint8Array(data);}
 else if(ArrayBuffer.isView(data)){body=new Uint8Array(data.buffer,data.byteOffset,data.byteLength);}
-fetch("/_stcore/http-bridge/send",{method:"POST",headers:{"X-Bridge-Id":id,"X-Bridge-Text":flag},body:body});
+sendChain=sendChain.then(function(){
+if(closed)return;
+return fetch("/_stcore/http-bridge/send",{method:"POST",headers:{"X-Bridge-Id":id,"X-Bridge-Text":flag},body:body}).then(function(r){if(!r.ok)throw new Error("send");});
+}).catch(function(){fail();});
 };
-self.close=function(){closed=true;self.readyState=3;if(id)fetch("/_stcore/http-bridge/close",{method:"POST",headers:{"X-Bridge-Id":id}});emit("close",{type:"close",code:1000,reason:"",wasClean:true});};
+self.close=function(){if(closed)return;closed=true;self.readyState=3;if(id)fetch("/_stcore/http-bridge/close",{method:"POST",headers:{"X-Bridge-Id":id}});emit("close",{type:"close",code:1000,reason:"",wasClean:true});};
 }
 S.CONNECTING=0;S.OPEN=1;S.CLOSING=2;S.CLOSED=3;
 window.WebSocket=S;
@@ -448,21 +459,37 @@ def _frame_messages(messages: list) -> bytes:
     return bytes(out)
 
 
+def _upstream_headers(cookie: str) -> dict[str, str]:
+    headers = {"Origin": f"http://{_HOST}:{_PORT}"}
+    if cookie:
+        headers["Cookie"] = cookie
+    return headers
+
+
+def _message_size(message) -> int:
+    if isinstance(message, str):
+        return 5 + len(message.encode("utf-8"))
+    return 5 + len(message)
+
+
 class _UpstreamBridge:
     """One local Streamlit websocket, fed by ordinary HTTP requests."""
 
-    def __init__(self, protocols: list[str]) -> None:
+    def __init__(self, protocols: list[str], cookie: str = "") -> None:
         from websockets.sync.client import connect
 
         self.ws = connect(
             f"ws://{_HOST}:{_PORT}/_stcore/stream",
             subprotocols=protocols or ["streamlit"],
-            additional_headers={"Origin": f"http://{_HOST}:{_PORT}"},
+            additional_headers=_upstream_headers(cookie),
             open_timeout=10,
             max_size=None,
         )
         self.queue: queue.Queue = queue.Queue()
+        self._pending = None
+        self._pending_lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self.last_used = time.monotonic()
         threading.Thread(target=self._read, name="stream-bridge", daemon=True).start()
 
     def _read(self) -> None:
@@ -473,29 +500,46 @@ class _UpstreamBridge:
             self.queue.put(None)
 
     def send(self, payload: bytes, text: bool) -> None:
+        self.last_used = time.monotonic()
         with self._send_lock:
             if text:
                 self.ws.send(payload.decode("utf-8"))
             else:
                 self.ws.send(payload)
 
-    def recv_batch(self, timeout: float) -> list | None:
-        try:
-            first = self.queue.get(timeout=timeout)
-        except queue.Empty:
-            return []
+    def recv_batch(self, timeout: float) -> tuple[list, bool]:
+        """Return queued messages and whether the upstream socket has closed."""
+        self.last_used = time.monotonic()
+        with self._pending_lock:
+            if self._pending is None:
+                try:
+                    first = self.queue.get(timeout=timeout)
+                except queue.Empty:
+                    return [], False
+            else:
+                first = self._pending
+                self._pending = None
         if first is None:
-            return None
+            return [], True
         messages = [first]
-        while True:
+        size = _message_size(first)
+        closed = False
+        while size < _BRIDGE_BATCH_BYTES:
             try:
                 nxt = self.queue.get_nowait()
             except queue.Empty:
                 break
             if nxt is None:
+                closed = True
+                break
+            extra = _message_size(nxt)
+            if size + extra > _BRIDGE_BATCH_BYTES:
+                with self._pending_lock:
+                    self._pending = nxt
                 break
             messages.append(nxt)
-        return messages
+            size += extra
+        return messages, closed
 
     def close(self) -> None:
         try:
@@ -512,11 +556,18 @@ def _bridge_protocols(body: bytes) -> list[str]:
 
 def _remember_bridge(bridge: _UpstreamBridge) -> str:
     bridge_id = uuid.uuid4().hex
+    stale: list[_UpstreamBridge] = []
+    now = time.monotonic()
     with _bridges_lock:
-        if len(_bridges) >= 40:
-            oldest = next(iter(_bridges))
-            _bridges.pop(oldest).close()
+        for key, item in list(_bridges.items()):
+            if now - item.last_used > _BRIDGE_IDLE_S:
+                stale.append(_bridges.pop(key))
+        while len(_bridges) >= _BRIDGE_LIMIT:
+            oldest_id = min(_bridges, key=lambda key: _bridges[key].last_used)
+            stale.append(_bridges.pop(oldest_id))
         _bridges[bridge_id] = bridge
+    for item in stale:
+        item.close()
     return bridge_id
 
 
@@ -545,7 +596,25 @@ def _plain(start_response, status: str, body: bytes, extra: list | None = None):
     return [body]
 
 
+def _same_site_request(environ) -> bool:
+    """Allow the app's own pages to open a bridge. Refuse another site."""
+    site = str(environ.get("HTTP_SEC_FETCH_SITE", "")).strip().lower()
+    if site in {"same-origin", "none"}:
+        return True
+    if site:
+        return False
+    origin = str(environ.get("HTTP_ORIGIN", "")).strip()
+    host = str(environ.get("HTTP_HOST", "")).strip()
+    if not origin or origin == "null" or not host:
+        return False
+    return origin.endswith("://" + host)
+
+
 def _bridge_http(environ, start_response):
+    if str(environ.get("REQUEST_METHOD", "")).upper() != "POST":
+        return _plain(start_response, "405 Method Not Allowed", b"")
+    if not _same_site_request(environ):
+        return _plain(start_response, "403 Forbidden", b"")
     ensure_streamlit()
     path = environ.get("PATH_INFO") or ""
     action = path[len(_BRIDGE_PREFIX) :].strip("/")
@@ -557,7 +626,10 @@ def _bridge_http(environ, start_response):
     body = environ["wsgi.input"].read(length) if length else b""
     if action == "open":
         try:
-            bridge = _UpstreamBridge(_bridge_protocols(body))
+            bridge = _UpstreamBridge(
+                _bridge_protocols(body),
+                str(environ.get("HTTP_COOKIE", "")),
+            )
         except Exception:
             return _plain(start_response, "502 Bad Gateway", b"")
         return _plain(start_response, "200 OK", _remember_bridge(bridge).encode())
@@ -581,22 +653,12 @@ def _bridge_http(environ, start_response):
             return _plain(start_response, "502 Bad Gateway", b"")
         return _plain(start_response, "204 No Content", b"")
     if action == "recv":
-        batch = bridge.recv_batch(20)
-        if batch is None:
+        batch, closed = bridge.recv_batch(20)
+        extra = [("content-type", "application/octet-stream")]
+        if closed:
             _drop_bridge(bridge_id)
-            return _plain(
-                start_response,
-                "200 OK",
-                b"",
-                [("x-bridge-closed", "1"), ("content-type", "application/octet-stream")],
-            )
-        payload = _frame_messages(batch)
-        return _plain(
-            start_response,
-            "200 OK",
-            payload,
-            [("content-type", "application/octet-stream")],
-        )
+            extra.append(("x-bridge-closed", "1"))
+        return _plain(start_response, "200 OK", _frame_messages(batch), extra)
     return _plain(start_response, "404 Not Found", b"")
 
 

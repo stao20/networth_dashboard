@@ -13,7 +13,9 @@ import pytest
 from app import (
     _forward_headers,
     _response_header_pairs,
+    _same_site_request,
     _subprotocols,
+    _upstream_headers,
     app,
     _port_open,
     materialize_secrets,
@@ -92,15 +94,33 @@ def _bridge_call(path, body=b"", headers=None):
     return captured["status"], payload
 
 
+def test_bridge_refuses_another_site_and_keeps_login_cookie():
+    status, _ = _bridge_call(
+        "/_stcore/http-bridge/open",
+        b"streamlit",
+        headers={"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"},
+    )
+    assert status.startswith("403")
+    headers = _upstream_headers("session=1")
+    assert headers["Cookie"] == "session=1"
+    assert headers["Origin"].startswith("http://127.0.0.1:")
+    assert _same_site_request({"HTTP_SEC_FETCH_SITE": "same-origin"})
+    assert not _same_site_request({"HTTP_SEC_FETCH_SITE": "cross-site"})
+
+
 @pytest.mark.skipif(not _port_open(), reason="dashboard is not listening")
 def test_http_bridge_opens_upstream_websocket():
-    status, payload = _bridge_call("/_stcore/http-bridge/open", b"streamlit")
+    status, payload = _bridge_call(
+        "/_stcore/http-bridge/open",
+        b"streamlit",
+        headers={"Sec-Fetch-Site": "same-origin"},
+    )
     assert status.startswith("200"), status
     bridge_id = payload.decode().strip()
     assert bridge_id
     closed, _ = _bridge_call(
         "/_stcore/http-bridge/close",
-        headers={"X-Bridge-Id": bridge_id},
+        headers={"X-Bridge-Id": bridge_id, "Sec-Fetch-Site": "same-origin"},
     )
     assert closed.startswith("204")
 
