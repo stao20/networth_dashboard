@@ -17,9 +17,10 @@ import json
 from httpx import Auth
 from supabase import create_client
 
-# Google subject for the signed-in visitor. Set per call so one shared client
+# Viewer id for the signed-in person. Set per call so one shared client
 # cannot mix two visitors. Requests send a JWT signed with the project secret,
-# never an unsigned user header.
+# never an unsigned user header. On the hosted app this id is the Grok Build
+# viewer's sub.
 _current_user_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "networth_user_id", default=None
 )
@@ -45,8 +46,38 @@ def jwt_role(token: str) -> str | None:
     return role if isinstance(role, str) else None
 
 
+def stored_profile(user_id: str, email: str, name: str) -> tuple[str, str]:
+    """Name and email stored on the users row.
+
+    An empty address cannot satisfy the unique email column, so it is replaced
+    with a hash placeholder. The placeholder is not shown in the dashboard.
+    """
+    stored_name = name.strip() or "Signed-in user"
+    stored_email = email.strip()
+    if stored_email:
+        return stored_email, stored_name
+    digest = hashlib.sha256(user_id.encode()).hexdigest()[:20]
+    return f"viewer-{digest}@users.invalid", stored_name
+
+
+def is_email_conflict(exc: BaseException) -> bool:
+    """True when Postgres rejected the insert because the email is taken."""
+    parts = [
+        getattr(exc, "code", ""),
+        getattr(exc, "message", ""),
+        getattr(exc, "details", ""),
+    ]
+    text = " ".join(str(part or "") for part in parts).lower()
+    duplicate = "23505" in text or "duplicate" in text
+    return duplicate and "email" in text
+
+
+class ProfileEmailTaken(Exception):
+    """A profile already uses this email under a different id."""
+
+
 def mint_user_jwt(user_id: str, secret: str, *, now: int | None = None) -> str:
-    """HS256 login token whose `sub` is this visitor's Google subject."""
+    """HS256 login token whose `sub` is this visitor's id."""
     if not user_id:
         raise ValueError("user_id is required")
     if not secret:
@@ -197,26 +228,28 @@ class SupabaseHandler(DatabaseHandler):
             session.auth = _UserJwtAuth(jwt_secret)
 
     @_scoped
-    def get_or_create_user(self, google_id: str, email: str, name: str) -> dict:
-        """Get or create a user in the database"""
+    def get_or_create_user(self, user_id: str, email: str, name: str) -> dict:
+        """Get or create the signed-in viewer. Does not rewrite another id."""
+        stored_email, stored_name = stored_profile(user_id, email, name)
         try:
-            # Try to get existing user
-            response = self.supabase.table("users").select("*").eq("id", google_id).execute()
+            response = self.supabase.table("users").select("*").eq("id", user_id).execute()
             if response.data:
                 return response.data[0]
 
-            # Create new user if not exists
-            response = self.supabase.table("users").insert({
-                "id": google_id,
-                "email": email,
-                "name": name
+            self.supabase.table("users").insert({
+                "id": user_id,
+                "email": stored_email,
+                "name": stored_name,
             }, returning='minimal').execute()
-            
-            # Fetch the user after creation
-            response = self.supabase.table("users").select("*").eq("id", google_id).execute()
+
+            response = self.supabase.table("users").select("*").eq("id", user_id).execute()
             return response.data[0]
+        except ProfileEmailTaken:
+            raise
         except Exception as e:
-            logging.error(f"Error in get_or_create_user: {str(e)}")
+            if is_email_conflict(e):
+                raise ProfileEmailTaken() from None
+            logging.error(f"Error in get_or_create_user: {type(e).__name__}")
             raise
 
     @_scoped

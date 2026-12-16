@@ -12,7 +12,8 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from config import Config
-from utils.auth import GoogleAuth
+from utils.auth import current_session, display_name, signed_out_message
+from utils.db import ProfileEmailTaken
 from utils.units import (
     APP_TZ,
     NHS_WEEKLY_MODERATE_MIN,
@@ -34,11 +35,13 @@ st.caption(
     "[NHS obesity treatment guidance](https://www.nhs.uk/conditions/obesity/treatment/)."
 )
 
-auth = GoogleAuth()
-user_tuple = auth.login_button()
-if user_tuple is None:
+session = current_session()
+if not session["user_id"]:
+    st.warning(signed_out_message(session))
     st.stop()
-user_id, user_email, user_name = user_tuple
+user_id = session["user_id"]
+user_email = session["email"]
+user_name = display_name(session)
 
 db = Config.DB_HANDLER
 
@@ -46,6 +49,15 @@ if not Config.is_prod():
     st.error(
         "🚧 Weight Loss Tracker is Supabase-only in v1. "
         "Run with `ENV=prod` (or against a Supabase backend) to use this page."
+    )
+    st.stop()
+
+try:
+    db.get_or_create_user(user_id, user_email, user_name)
+except ProfileEmailTaken:
+    st.error(
+        "An existing profile already uses this sign-in email. "
+        "Those records have not been moved to this sign-in yet."
     )
     st.stop()
 

@@ -177,6 +177,31 @@ def test_response_headers_keep_every_set_cookie():
     ]
 
 
+def test_upstream_drops_client_viewer_and_identity_token(monkeypatch):
+    monkeypatch.setattr(
+        "app._viewer_headers_for_scope",
+        lambda _scope: [("x-networth-viewer-sub", "user%3A100")],
+    )
+    scope = {
+        "headers": [
+            (b"x-cursor-identity", b"raw-token"),
+            (b"x-networth-viewer-sub", b"forged"),
+            (b"cookie", b"session=1"),
+        ]
+    }
+    stripped = {key.lower(): value for key, value in _forward_headers(scope)}
+    assert "x-cursor-identity" not in stripped
+    assert "x-networth-viewer-sub" not in stripped
+    assert stripped["cookie"] == "session=1"
+
+    forwarded = {
+        key.lower(): value for key, value in _forward_headers(scope, include_viewer=True)
+    }
+    assert forwarded["x-networth-viewer-sub"] == "user%3A100"
+    assert "raw-token" not in forwarded.values()
+    assert "forged" not in forwarded.values()
+
+
 def test_upstream_origin_matches_loopback_host():
     scope = {
         "headers": [

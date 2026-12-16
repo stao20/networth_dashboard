@@ -1,41 +1,48 @@
+"""Signed-in viewer for dashboard writes.
+
+On the hosted app the stored user id is the Grok Build viewer's sub.
+Streamlit Google login is not used.
+"""
+
+from __future__ import annotations
+
 import streamlit as st
-from typing import Optional, Tuple
 
-class GoogleAuth:
-    def __init__(self):
-        """Initialize the authentication handler"""
-        if "user_info" not in st.session_state:
-            st.session_state.user_info = None
+from utils.viewer import (
+    hosted_runtime,
+    storage_session,
+    verify_identity_headers,
+    viewer_from_injected_headers,
+)
 
-    def login_button(self) -> Optional[Tuple[str, str, str]]:
-        """Display Google login button and handle authentication flow"""
-        try:
-            if not st.user.is_logged_in:
-                st.write("Please log in to continue:")
-                st.button("Login with Google", on_click=st.login, args=("google",))
-                return None
-            
-            # User is authenticated, get user info
-            user_info = {
-                "id": st.user.sub,  # Google OAuth uses 'sub' as the unique user ID
-                "email": st.user.email,
-                "name": st.user.name
-            }
-            st.session_state.user_info = user_info
-            return (user_info["id"], user_info["email"], user_info["name"])
-            
-        except Exception as e:
-            st.error(f"Authentication error: {str(e)}")
-            if "invalid_client" in str(e):
-                st.error("Invalid client configuration. Please check your Google OAuth credentials.")
-                st.info("Make sure your client ID and client secret are correct in .streamlit/secrets.toml")
-            return None
 
-    def logout(self):
-        """Log out the current user"""
-        try:
-            st.session_state.user_info = None
-            st.logout()
-        except Exception as e:
-            st.error(f"Logout error: {str(e)}")
-            st.rerun()
+def _request_headers() -> dict[str, str]:
+    try:
+        raw = st.context.headers
+        return {str(key).lower(): str(value) for key, value in raw.items()}
+    except Exception:
+        return {}
+
+
+def current_session() -> dict:
+    """Return the viewer id to store, or no id when the viewer is not a person."""
+    headers = _request_headers()
+    if headers.get("x-networth-viewer-sub"):
+        return storage_session(viewer_from_injected_headers(headers))
+    if hosted_runtime():
+        return storage_session({"verified": False, "reason": "missing_header"})
+    return storage_session(verify_identity_headers({}))
+
+
+def signed_out_message(session: dict) -> str:
+    if session.get("reason") == "preview":
+        return "This preview does not use the live dashboard data."
+    if session.get("reason") == "not_person":
+        return "Open this dashboard in the browser while signed in."
+    return "Sign in with Grok Build to use this dashboard."
+
+
+def display_name(session: dict) -> str:
+    name = session.get("name") if isinstance(session.get("name"), str) else ""
+    name = name.strip()
+    return name or "Signed-in user"
