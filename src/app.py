@@ -404,15 +404,18 @@ function emit(type,ev){var h=self["on"+type];if(typeof h==="function")h.call(sel
 self.addEventListener=function(t,fn){(listeners[t]=listeners[t]||[]).push(fn);};
 self.removeEventListener=function(t,fn){listeners[t]=(listeners[t]||[]).filter(function(f){return f!==fn;});};
 var id=null,closed=false,sendChain=Promise.resolve();
-function fail(){if(closed)return;closed=true;self.readyState=3;emit("error",{type:"error"});emit("close",{type:"close",code:1006,reason:"",wasClean:false});}
+function release(){if(id)fetch("/_stcore/http-bridge/close",{method:"POST",headers:{"X-Bridge-Id":id}});}
+function fail(){if(closed)return;closed=true;self.readyState=3;release();emit("error",{type:"error"});emit("close",{type:"close",code:1006,reason:"",wasClean:false});}
 function pump(){
 if(closed||!id)return;
 fetch("/_stcore/http-bridge/recv",{method:"POST",headers:{"X-Bridge-Id":id}})
-.then(function(r){if(!r.ok)throw new Error("recv");return r.arrayBuffer().then(function(buf){
+.then(function(r){if(closed)return;if(!r.ok)throw new Error("recv");return r.arrayBuffer().then(function(buf){
+if(closed)return;
 var view=new DataView(buf),o=0;
-while(o+5<=buf.byteLength){var kind=view.getUint8(o),n=view.getUint32(o+1);o+=5;var slice=buf.slice(o,o+n);o+=n;
+while(!closed&&o+5<=buf.byteLength){var kind=view.getUint8(o),n=view.getUint32(o+1);o+=5;var slice=buf.slice(o,o+n);o+=n;
 var data=kind===1?new TextDecoder().decode(slice):(self.binaryType==="arraybuffer"?slice:new Blob([slice]));
 emit("message",{data:data,type:"message"});} 
+if(closed)return;
 if(r.headers.get("x-bridge-closed")==="1"){closed=true;self.readyState=3;emit("close",{type:"close",code:1000,reason:"",wasClean:true});return;}
 pump();});})
 .catch(function(){fail();});
@@ -437,7 +440,7 @@ if(closed)return;
 return fetch("/_stcore/http-bridge/send",{method:"POST",headers:{"X-Bridge-Id":id,"X-Bridge-Text":flag},body:body}).then(function(r){if(!r.ok)throw new Error("send");});
 }).catch(function(){fail();});
 };
-self.close=function(){if(closed)return;closed=true;self.readyState=3;if(id)fetch("/_stcore/http-bridge/close",{method:"POST",headers:{"X-Bridge-Id":id}});emit("close",{type:"close",code:1000,reason:"",wasClean:true});};
+self.close=function(){if(closed)return;closed=true;self.readyState=3;release();emit("close",{type:"close",code:1000,reason:"",wasClean:true});};
 }
 S.CONNECTING=0;S.OPEN=1;S.CLOSING=2;S.CLOSED=3;
 window.WebSocket=S;
