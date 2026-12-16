@@ -14,6 +14,7 @@ import queue
 import secrets
 import shutil
 import subprocess
+import tempfile
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -35,8 +36,37 @@ _SEAL_FIELDS = (
     _VIEWER_KIND,
     _VIEWER_STAGE,
 )
-# Same process as Streamlit. A client that opens Streamlit directly does not know it.
-_SEAL_KEY = secrets.token_bytes(32)
+# Shared by every process of this app, including a Streamlit server already
+# listening on the loopback port. A browser cannot read the file.
+_SEAL_PATH = Path(tempfile.gettempdir()) / "networth-viewer-seal"
+
+
+def _read_seal_key() -> bytes:
+    path = _SEAL_PATH
+    try:
+        existing = path.read_bytes()
+    except OSError:
+        existing = b""
+    if len(existing) == 32:
+        return existing
+    key = secrets.token_bytes(32)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError:
+        try:
+            existing = path.read_bytes()
+        except OSError:
+            return key
+        return existing if len(existing) == 32 else key
+    try:
+        os.write(fd, key)
+    finally:
+        os.close(fd)
+    return key
+
+
+_SEAL_KEY = _read_seal_key()
 
 
 def hosted_runtime() -> bool:
@@ -231,12 +261,19 @@ def encode_viewer_headers(viewer: Mapping) -> list[tuple[str, str]]:
     return [*pairs, (_VIEWER_MAC, _seal(pairs))]
 
 
+def _seals_match(given: str, expected: str) -> bool:
+    try:
+        return hmac.compare_digest(given.encode("ascii"), expected.encode("ascii"))
+    except (UnicodeEncodeError, TypeError):
+        return False
+
+
 def viewer_from_injected_headers(headers: Mapping[str, str]) -> dict:
-    """Accept viewer headers only when this process sealed them."""
+    """Accept viewer headers only when they carry this app's seal."""
     lowered = {str(key).lower(): str(value) for key, value in headers.items()}
     pairs = [(name, lowered.get(name, "")) for name in _SEAL_FIELDS]
     given = lowered.get(_VIEWER_MAC, "")
-    if not given or not hmac.compare_digest(given, _seal(pairs)):
+    if not given or not _seals_match(given, _seal(pairs)):
         return {"verified": False, "reason": "bad_seal"}
     sub = unquote(lowered.get(_VIEWER_SUB, ""))
     if not sub:

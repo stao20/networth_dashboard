@@ -117,6 +117,33 @@ def test_unsigned_viewer_header_stays_signed_out_when_hosted(monkeypatch):
     assert current_session()["user_id"] is None
 
 
+def test_non_ascii_seal_does_not_crash(monkeypatch):
+    monkeypatch.setenv("CURSOR_APP_ID", "app-test")
+    monkeypatch.setattr(
+        "utils.auth._request_headers",
+        lambda: {
+            "x-networth-viewer-sub": "user%3A100",
+            "x-networth-viewer-mac": "not-ascii-\u00e9",
+        },
+    )
+    assert current_session()["user_id"] is None
+    assert viewer_from_injected_headers(
+        {"x-networth-viewer-sub": "user%3A100", "x-networth-viewer-mac": "not-ascii-\u00e9"}
+    ) == {"verified": False, "reason": "bad_seal"}
+
+
+def test_seal_key_is_reused_from_a_private_file(tmp_path, monkeypatch):
+    from utils import viewer
+
+    path = tmp_path / "seal"
+    monkeypatch.setattr(viewer, "_SEAL_PATH", path)
+    first = viewer._read_seal_key()
+    second = viewer._read_seal_key()
+    assert first == second
+    assert len(first) == 32
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
 def test_node_runtime_is_packaged():
     import nodejs_wheel.executable  # noqa: F401
 
