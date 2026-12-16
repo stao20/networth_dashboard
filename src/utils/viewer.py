@@ -13,6 +13,7 @@ import os
 import queue
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -36,32 +37,77 @@ _SEAL_FIELDS = (
     _VIEWER_KIND,
     _VIEWER_STAGE,
 )
-# Shared by every process of this app, including a Streamlit server already
-# listening on the loopback port. A browser cannot read the file.
-_SEAL_PATH = Path(tempfile.gettempdir()) / "networth-viewer-seal"
+# A private directory named for this user. Another account cannot plant the key.
+def _default_seal_path() -> Path:
+    directory = Path(tempfile.gettempdir()) / f"networth-viewer-{os.getuid()}"
+    return directory / "seal"
 
 
-def _read_exact_seal(path: Path) -> bytes | None:
+_SEAL_PATH = _default_seal_path()
+
+
+def _owned_private_dir(directory: Path) -> bool:
     try:
-        data = path.read_bytes()
+        info = directory.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and info.st_uid == os.getuid()
+        and (info.st_mode & 0o077) == 0
+    )
+
+
+def _prepare_seal_dir(path: Path) -> bool:
+    directory = path.parent
+    try:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if not _owned_private_dir(directory):
+            return False
+        if directory.lstat().st_mode & 0o077:
+            os.chmod(directory, 0o700)
+    except OSError:
+        return False
+    return _owned_private_dir(directory)
+
+
+def _read_owned_seal(path: Path) -> bytes | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         return None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_size != 32
+        ):
+            return None
+        data = os.read(fd, 32)
+    finally:
+        os.close(fd)
     return data if len(data) == 32 else None
 
 
 def _read_seal_key() -> bytes:
-    """One 32-byte key for every process. A short or empty file is replaced."""
+    """One 32-byte key for this user's processes. A planted file is ignored."""
     path = _SEAL_PATH
-    existing = _read_exact_seal(path)
+    if not _prepare_seal_dir(path):
+        return secrets.token_bytes(32)
+    existing = _read_owned_seal(path)
     if existing is not None:
         return existing
     key = secrets.token_bytes(32)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(
+            tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600
+        )
         try:
-            written = os.write(fd, key)
-            if written != len(key):
+            if os.write(fd, key) != len(key):
                 raise OSError("short seal write")
         finally:
             os.close(fd)
@@ -71,7 +117,7 @@ def _read_seal_key() -> bytes:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
-    settled = _read_exact_seal(path)
+    settled = _read_owned_seal(path)
     return settled if settled is not None else key
 
 

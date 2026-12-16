@@ -1,5 +1,6 @@
 """The stored Supabase id is the verified Grok Build viewer sub."""
 
+import os
 from pathlib import Path
 
 from utils.auth import current_session
@@ -135,7 +136,9 @@ def test_non_ascii_seal_does_not_crash(monkeypatch):
 def test_seal_key_is_reused_from_a_private_file(tmp_path, monkeypatch):
     from utils import viewer
 
-    path = tmp_path / "seal"
+    directory = tmp_path / "private"
+    directory.mkdir(mode=0o700)
+    path = directory / "seal"
     monkeypatch.setattr(viewer, "_SEAL_PATH", path)
     first = viewer._read_seal_key()
     second = viewer._read_seal_key()
@@ -147,8 +150,11 @@ def test_seal_key_is_reused_from_a_private_file(tmp_path, monkeypatch):
 def test_short_seal_file_is_replaced_with_one_shared_key(tmp_path, monkeypatch):
     from utils import viewer
 
-    path = tmp_path / "seal"
+    directory = tmp_path / "private"
+    directory.mkdir(mode=0o700)
+    path = directory / "seal"
     path.write_bytes(b"short")
+    os.chmod(path, 0o600)
     monkeypatch.setattr(viewer, "_SEAL_PATH", path)
     first = viewer._read_seal_key()
     second = viewer._read_seal_key()
