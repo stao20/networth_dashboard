@@ -144,6 +144,18 @@ def test_seal_key_is_reused_from_a_private_file(tmp_path, monkeypatch):
     assert path.stat().st_mode & 0o777 == 0o600
 
 
+def test_short_seal_file_is_replaced_with_one_shared_key(tmp_path, monkeypatch):
+    from utils import viewer
+
+    path = tmp_path / "seal"
+    path.write_bytes(b"short")
+    monkeypatch.setattr(viewer, "_SEAL_PATH", path)
+    first = viewer._read_seal_key()
+    second = viewer._read_seal_key()
+    assert first == second == path.read_bytes()
+    assert len(first) == 32
+
+
 def test_node_runtime_is_packaged():
     import nodejs_wheel.executable  # noqa: F401
 

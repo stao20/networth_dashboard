@@ -41,29 +41,38 @@ _SEAL_FIELDS = (
 _SEAL_PATH = Path(tempfile.gettempdir()) / "networth-viewer-seal"
 
 
-def _read_seal_key() -> bytes:
-    path = _SEAL_PATH
+def _read_exact_seal(path: Path) -> bytes | None:
     try:
-        existing = path.read_bytes()
+        data = path.read_bytes()
     except OSError:
-        existing = b""
-    if len(existing) == 32:
+        return None
+    return data if len(data) == 32 else None
+
+
+def _read_seal_key() -> bytes:
+    """One 32-byte key for every process. A short or empty file is replaced."""
+    path = _SEAL_PATH
+    existing = _read_exact_seal(path)
+    if existing is not None:
         return existing
     key = secrets.token_bytes(32)
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
-        fd = os.open(path, flags, 0o600)
-    except FileExistsError:
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
-            existing = path.read_bytes()
+            written = os.write(fd, key)
+            if written != len(key):
+                raise OSError("short seal write")
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
         except OSError:
-            return key
-        return existing if len(existing) == 32 else key
-    try:
-        os.write(fd, key)
-    finally:
-        os.close(fd)
-    return key
+            pass
+    settled = _read_exact_seal(path)
+    return settled if settled is not None else key
 
 
 _SEAL_KEY = _read_seal_key()
