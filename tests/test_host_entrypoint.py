@@ -1,6 +1,7 @@
 """The host entrypoint is an ASGI app in front of the Streamlit dashboard."""
 
 import ast
+import time
 from pathlib import Path
 
 import httpx
@@ -14,6 +15,37 @@ from app import (
     _port_open,
     materialize_secrets,
 )
+
+
+def test_inprocess_dashboard_answers_health():
+    import threading
+    import urllib.request
+
+    from app import _run_streamlit, _servers
+
+    port = 8516
+    thread = threading.Thread(
+        target=_run_streamlit, kwargs={"port": port}, daemon=True
+    )
+    thread.start()
+    deadline = time.time() + 30
+    body = b""
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/_stcore/health", timeout=1
+            ) as response:
+                body = response.read()
+                status = response.status
+            break
+        except Exception:
+            time.sleep(0.2)
+    else:
+        raise AssertionError("in-process dashboard did not answer")
+    assert status == 200
+    assert body.strip() == b"ok"
+    if _servers:
+        _servers[-1].stop()
 
 
 def test_module_exports_top_level_app():

@@ -12,8 +12,6 @@ import hashlib
 import hmac
 import os
 import socket
-import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -42,49 +40,88 @@ _HOP_BY_HOP = {
 }
 
 _lock = threading.Lock()
-_process: subprocess.Popen | None = None
+_thread: threading.Thread | None = None
+_start_error: BaseException | None = None
+_servers: list = []
 
 
-def _port_open() -> bool:
+def _port_open(port: int = _PORT) -> bool:
     with socket.socket() as sock:
         sock.settimeout(0.2)
-        return sock.connect_ex((_HOST, _PORT)) == 0
+        return sock.connect_ex((_HOST, port)) == 0
+
+
+def _run_streamlit(secrets_path: Path | None = None, port: int = _PORT) -> None:
+    """Run Streamlit in this process so it sees the host's installed packages."""
+    global _start_error
+    from streamlit.web.bootstrap import (
+        _fix_pydeck_mapbox_api_warning,
+        _fix_sys_argv,
+        _fix_sys_path,
+        _fix_tornado_crash,
+        load_config_options,
+    )
+    from streamlit.web.server.server import Server
+
+    home = Path(tempfile.gettempdir()) / "networth-streamlit-home"
+    home.mkdir(parents=True, exist_ok=True)
+    os.environ["HOME"] = str(home)
+    flags: dict = {
+        "server_port": port,
+        "server_address": _HOST,
+        "server_headless": True,
+        "browser_gatherUsageStats": False,
+        "global_developmentMode": False,
+    }
+    if secrets_path is not None:
+        flags["secrets_files"] = [str(secrets_path)]
+    load_config_options(flags)
+    script = str(SCRIPT)
+    _fix_sys_path(script)
+    _fix_tornado_crash()
+    _fix_sys_argv(script, [])
+    _fix_pydeck_mapbox_api_warning()
+    server = Server(script, False)
+    _servers.append(server)
+
+    async def _main() -> None:
+        await server.start()
+        await server.stopped
+
+    try:
+        asyncio.run(_main())
+    except BaseException as exc:
+        _start_error = exc
+        raise
 
 
 def ensure_streamlit() -> None:
     """Start the dashboard if it is not already listening."""
-    global _process
+    global _thread
     with _lock:
         if _port_open():
             return
-        if _process is not None and _process.poll() is None:
+        if _thread is not None and _thread.is_alive():
             pass
         else:
-            command = [
-                sys.executable,
-                "-m",
-                "streamlit",
-                "run",
-                str(SCRIPT),
-                "--server.address",
-                _HOST,
-                "--server.port",
-                str(_PORT),
-                "--server.headless",
-                "true",
-                "--browser.gatherUsageStats",
-                "false",
-            ]
             secrets_path = materialize_secrets(ROOT, os.environ)
-            if secrets_path is not None:
-                command.extend(["--secrets.files", str(secrets_path)])
-            _process = subprocess.Popen(command, cwd=str(ROOT))
+            _thread = threading.Thread(
+                target=_run_streamlit,
+                args=(secrets_path, _PORT),
+                name="streamlit",
+                daemon=True,
+            )
+            _thread.start()
     limit = time.time() + _START_TIMEOUT_S
     while time.time() < limit:
         if _port_open():
             return
-        if _process is not None and _process.poll() is not None:
-            raise RuntimeError("The dashboard process exited before it started listening.")
+        if _start_error is not None:
+            raise RuntimeError(
+                f"The dashboard failed to start ({type(_start_error).__name__})."
+            ) from _start_error
+        if _thread is not None and not _thread.is_alive():
+            raise RuntimeError("The dashboard stopped before it started listening.")
         time.sleep(0.2)
     raise RuntimeError("The dashboard did not start listening in time.")
 
