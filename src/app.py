@@ -22,6 +22,7 @@ import tomllib
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 
@@ -211,6 +212,8 @@ _GOOGLE_PROVIDER_ENV = (
     ("client_secret", "STREAMLIT_AUTH_CLIENT_SECRET"),
     ("server_metadata_url", "STREAMLIT_AUTH_SERVER_METADATA_URL"),
 )
+# Public callback for this hosted app. Not a credential.
+_HOSTED_OAUTH_REDIRECT = "https://networth-dashboard.apps.grok.bot/oauth2callback"
 
 
 def _toml_string(value: str) -> str:
@@ -221,6 +224,26 @@ def _toml_string(value: str) -> str:
         .replace("\r", "\\r")
     )
     return f'"{escaped}"'
+
+
+def _is_streamlit_cloud_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    return host == "streamlit.app" or host.endswith(".streamlit.app")
+
+
+def _redirect_uri(env: Mapping[str, str]) -> str | None:
+    """Callback Streamlit sends to Google.
+
+    A saved Streamlit Cloud callback would send the user back to
+    networth-dashboard.streamlit.app. The hosted app uses its own callback
+    instead. Any other saved URI, including localhost, is left unchanged.
+    """
+    raw = env.get("STREAMLIT_AUTH_REDIRECT_URI") or ""
+    if not raw:
+        return None
+    if _is_streamlit_cloud_host(raw):
+        return _HOSTED_OAUTH_REDIRECT
+    return raw
 
 
 def _google_provider_from_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -244,6 +267,40 @@ def _toml_table(section: str, values: Mapping[str, str]) -> str:
 def _mapping_get(mapping: Mapping, key: str) -> Mapping | None:
     value = mapping.get(key)
     return value if isinstance(value, Mapping) else None
+
+
+def _replace_streamlit_cloud_redirect(path: Path) -> None:
+    """Point an existing secrets file at the hosted callback."""
+    try:
+        existing = path.read_text(encoding="utf-8")
+        parsed = tomllib.loads(existing)
+    except (OSError, tomllib.TOMLDecodeError):
+        return
+    auth = parsed.get("auth")
+    if not isinstance(auth, Mapping):
+        return
+    current = auth.get("redirect_uri")
+    if not isinstance(current, str) or not _is_streamlit_cloud_host(current):
+        return
+    updated: list[str] = []
+    replaced = False
+    for line in existing.splitlines():
+        stripped = line.strip()
+        if not replaced and stripped.startswith("redirect_uri") and "=" in stripped:
+            updated.append(f"redirect_uri = {_toml_string(_HOSTED_OAUTH_REDIRECT)}")
+            replaced = True
+            continue
+        updated.append(line)
+    if not replaced:
+        return
+    text = "\n".join(updated)
+    if existing.endswith("\n"):
+        text += "\n"
+    path.write_text(text, encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _append_google_provider(path: Path, provider: Mapping[str, str]) -> None:
@@ -309,7 +366,8 @@ def materialize_secrets(
     """Write secrets.toml from host env when the project file is absent.
 
     If that file is already present, add a missing ``[auth.google]`` table from
-    the host env and leave every other value unchanged. Returns the file
+    the host env and replace a Streamlit Cloud redirect with the hosted
+    callback. Other values are left unchanged. Returns the file
     Streamlit should load, or None to keep Streamlit's default search. The
     project directory is used when it is writable; otherwise a temp directory
     is used. Values are not logged.
@@ -318,11 +376,14 @@ def materialize_secrets(
     path = _secrets_write_path(root, fallback_dir)
     if path is None:
         # A previous process may have written flat [auth] only. st.login("google")
-        # still fails until [auth.google] exists. Leave every other value as-is.
+        # still fails until [auth.google] exists. A Streamlit Cloud redirect is
+        # replaced; every other value stays as it was.
         project = root / ".streamlit" / "secrets.toml"
-        if provider and project.is_file():
+        if project.is_file():
             try:
-                _append_google_provider(project, provider)
+                _replace_streamlit_cloud_redirect(project)
+                if provider:
+                    _append_google_provider(project, provider)
             except OSError:
                 pass
         return None
@@ -333,6 +394,10 @@ def materialize_secrets(
             continue
         sections.setdefault(section, {})[key] = value
     auth = sections.get("auth")
+    redirect = _redirect_uri(env)
+    if redirect:
+        auth = sections.setdefault("auth", {})
+        auth["redirect_uri"] = redirect
     if auth is not None and "cookie_secret" not in auth:
         cookie_secret = _stable_cookie_secret(env)
         if cookie_secret:

@@ -254,6 +254,51 @@ def test_google_login_reads_named_provider_section(tmp_path):
     assert "providers" not in auth
 
 
+_HOSTED_OAUTH_REDIRECT = "https://networth-dashboard.apps.grok.bot/oauth2callback"
+
+
+def test_streamlit_cloud_redirect_uses_hosted_callback(tmp_path):
+    env = {
+        **_GOOGLE_ENV,
+        "STREAMLIT_AUTH_REDIRECT_URI": (
+            "https://networth-dashboard.streamlit.app/oauth2callback"
+        ),
+    }
+    path = materialize_secrets(tmp_path / "app", env)
+    assert path is not None
+    parsed = tomllib.loads(path.read_text())
+    assert parsed["auth"]["redirect_uri"] == _HOSTED_OAUTH_REDIRECT
+    assert "streamlit.app" not in path.read_text()
+
+
+def test_existing_streamlit_cloud_redirect_is_rewritten(tmp_path):
+    root = tmp_path / "app"
+    secrets = root / ".streamlit" / "secrets.toml"
+    secrets.parent.mkdir(parents=True)
+    secrets.write_text(
+        "\n".join(
+            [
+                "[auth]",
+                'redirect_uri = "https://networth-dashboard.streamlit.app/oauth2callback"',
+                'cookie_secret = "already-set"',
+                'client_id = "flat-id"',
+                "",
+                "[supabase]",
+                'url = "https://example.supabase.co"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert materialize_secrets(root, _GOOGLE_ENV) is None
+    parsed = tomllib.loads(secrets.read_text())
+    assert parsed["auth"]["redirect_uri"] == _HOSTED_OAUTH_REDIRECT
+    assert parsed["auth"]["cookie_secret"] == "already-set"
+    assert parsed["auth"]["client_id"] == "flat-id"
+    assert parsed["supabase"]["url"] == "https://example.supabase.co"
+    assert "streamlit.app" not in secrets.read_text()
+
+
 def test_existing_flat_auth_gains_google_provider_once(tmp_path):
     root = tmp_path / "app"
     secrets = root / ".streamlit" / "secrets.toml"
