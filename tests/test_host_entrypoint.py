@@ -126,6 +126,24 @@ def test_http_bridge_opens_upstream_websocket():
     assert closed.startswith("204")
 
 
+def test_stream_polyfill_pins_requests_to_one_instance():
+    from app import _inject_stream_polyfill, _POLYFILL
+
+    script = _POLYFILL.decode("utf-8")
+    assert "x-vercel-affinity-id" in script
+    assert "sessionStorage" in script
+    html = _inject_stream_polyfill(b"<html><head></head></html>", "text/html")
+    assert b"x-vercel-affinity-id" in html
+
+
+def test_stream_polyfill_retries_requests_to_the_bridge():
+    from app import _POLYFILL
+
+    script = _POLYFILL.decode("utf-8")
+    for action in ("open", "recv", "send"):
+        assert f'retryFetch("/_stcore/http-bridge/{action}"' in script
+
+
 @pytest.mark.skipif(not _port_open(), reason="dashboard is not listening")
 def test_wsgi_websocket_bridge_returns_switching_protocols():
     client, server = socket.socketpair()

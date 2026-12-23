@@ -555,7 +555,61 @@ _BRIDGE_LIMIT = 40
 _BRIDGE_BATCH_BYTES = 1_000_000
 _bridges: dict[str, "_UpstreamBridge"] = {}
 _bridges_lock = threading.Lock()
+# The browser stream is an in-memory bridge on one Python instance. Pin all
+# same-origin fetch/XHR calls to one instance with Vercel's affinity header so
+# health checks and bridge polls do not land on another instance that has no
+# bridge id (a 404 there forced Streamlit to reconnect and reload the page).
+# Bridge requests also retry a few times in case the pinned instance is gone.
 _POLYFILL = b"""<script>(function(){
+var AFFINITY_KEY="__networth_affinity_id";
+function makeAffinity(){
+try{var v=sessionStorage.getItem(AFFINITY_KEY);if(!v){v="st_"+Math.random().toString(36).slice(2)+Date.now().toString(36);sessionStorage.setItem(AFFINITY_KEY,v);}return v;}catch(e){return "st_"+Math.random().toString(36).slice(2)+Date.now().toString(36);}
+}
+var AFFINITY=makeAffinity(),AFFINITY_HEADER="x-vercel-affinity-id";
+function isSameOrigin(url){
+try{return new URL(url,location.href).origin===location.origin;}catch(e){return false;}
+}
+var NativeFetch=window.fetch?window.fetch.bind(window):null;
+function withAffinity(input,init){
+var url=typeof input==="string"?input:(input&&input.url)||String(input);
+if(!isSameOrigin(url))return [input,init];
+if(input instanceof Request){
+try{var h0=new Headers((init&&init.headers)||input.headers);if(!h0.has(AFFINITY_HEADER))h0.set(AFFINITY_HEADER,AFFINITY);
+var r0=new Request(input,Object.assign({},init||{},{headers:h0}));return [r0,undefined];}catch(e){return [input,init];}
+}
+var h1=new Headers((init&&init.headers)||undefined);
+if(!h1.has(AFFINITY_HEADER))h1.set(AFFINITY_HEADER,AFFINITY);
+var o1=Object.assign({},init||{});o1.headers=h1;return [input,o1];
+}
+if(NativeFetch){
+window.fetch=function(input,init){
+var args=[input,init];try{args=withAffinity(input,init);}catch(e){}
+return NativeFetch(args[0],args[1]);
+};
+try{
+var xhrOpen=XMLHttpRequest.prototype.open,xhrSend=XMLHttpRequest.prototype.send;
+XMLHttpRequest.prototype.open=function(method,url){this.__stAffinityUrl=url;return xhrOpen.apply(this,arguments);};
+XMLHttpRequest.prototype.send=function(){
+try{if(this.__stAffinityUrl&&isSameOrigin(this.__stAffinityUrl))this.setRequestHeader(AFFINITY_HEADER,AFFINITY);}catch(e){}
+return xhrSend.apply(this,arguments);
+};
+}catch(e){}
+}
+function delay(ms){return new Promise(function(resolve){setTimeout(resolve,ms);});}
+function shouldRetry(status){return status===404||status===429||status>=500;}
+function retryFetch(url,opts,tries){
+var attempt=0;
+function run(){
+return fetch(url,opts).then(function(r){
+if(shouldRetry(r.status)&&attempt+1<tries){attempt+=1;return delay(Math.min(100*attempt,800)).then(run);}
+return r;
+},function(err){
+if(attempt+1<tries){attempt+=1;return delay(Math.min(100*attempt,800)).then(run);}
+throw err;
+});
+}
+return run();
+}
 var Native=window.WebSocket;
 function S(url,protocols){
 if(String(url).indexOf("_stcore/stream")<0){return new Native(url,protocols);}
@@ -570,20 +624,20 @@ function release(){if(id)fetch("/_stcore/http-bridge/close",{method:"POST",heade
 function fail(){if(closed)return;closed=true;self.readyState=3;release();emit("error",{type:"error"});emit("close",{type:"close",code:1006,reason:"",wasClean:false});}
 function pump(){
 if(closed||!id)return;
-fetch("/_stcore/http-bridge/recv",{method:"POST",headers:{"X-Bridge-Id":id}})
+retryFetch("/_stcore/http-bridge/recv",{method:"POST",headers:{"X-Bridge-Id":id}},10)
 .then(function(r){if(closed)return;if(!r.ok)throw new Error("recv");return r.arrayBuffer().then(function(buf){
 if(closed)return;
 var view=new DataView(buf),o=0;
 while(!closed&&o+5<=buf.byteLength){var kind=view.getUint8(o),n=view.getUint32(o+1);o+=5;var slice=buf.slice(o,o+n);o+=n;
 var data=kind===1?new TextDecoder().decode(slice):(self.binaryType==="arraybuffer"?slice:new Blob([slice]));
-emit("message",{data:data,type:"message"});} 
+emit("message",{data:data,type:"message"});}
 if(closed)return;
 if(r.headers.get("x-bridge-closed")==="1"){closed=true;self.readyState=3;emit("close",{type:"close",code:1000,reason:"",wasClean:true});return;}
 pump();});})
 .catch(function(){fail();});
 }
 var proto=Array.isArray(protocols)?protocols.join(","):(protocols||"streamlit");
-fetch("/_stcore/http-bridge/open",{method:"POST",headers:{"content-type":"text/plain"},body:proto})
+retryFetch("/_stcore/http-bridge/open",{method:"POST",headers:{"content-type":"text/plain"},body:proto},10)
 .then(function(r){if(!r.ok)throw new Error("open");return r.text();})
 .then(function(text){
 id=text.trim();
@@ -599,7 +653,7 @@ else if(data instanceof ArrayBuffer){body=new Uint8Array(data);}
 else if(ArrayBuffer.isView(data)){body=new Uint8Array(data.buffer,data.byteOffset,data.byteLength);}
 sendChain=sendChain.then(function(){
 if(closed)return;
-return fetch("/_stcore/http-bridge/send",{method:"POST",headers:{"X-Bridge-Id":id,"X-Bridge-Text":flag},body:body}).then(function(r){if(!r.ok)throw new Error("send");});
+return retryFetch("/_stcore/http-bridge/send",{method:"POST",headers:{"X-Bridge-Id":id,"X-Bridge-Text":flag},body:body},10).then(function(r){if(!r.ok)throw new Error("send");});
 }).catch(function(){fail();});
 };
 self.close=function(){if(closed)return;closed=true;self.readyState=3;release();emit("close",{type:"close",code:1000,reason:"",wasClean:true});};
