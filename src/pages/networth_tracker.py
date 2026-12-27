@@ -39,9 +39,18 @@ st.markdown("""
     .stTabs [data-baseweb="tab"] {
         padding: 10px 20px;
         background-color: #f0f2f6;
+        color: #31333F !important;
+    }
+    .stTabs [data-baseweb="tab"] p,
+    .stTabs [data-baseweb="tab"] [data-testid="stMarkdownContainer"] {
+        color: #31333F !important;
     }
     .stTabs [aria-selected="true"] {
         background-color: #4CAF50 !important;
+        color: white !important;
+    }
+    .stTabs [aria-selected="true"] p,
+    .stTabs [aria-selected="true"] [data-testid="stMarkdownContainer"] {
         color: white !important;
     }
     div[data-testid="stToolbar"] {
