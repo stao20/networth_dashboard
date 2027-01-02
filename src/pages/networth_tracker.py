@@ -9,8 +9,8 @@ from utils.auth import current_session, display_name, signed_out_message
 from utils.db import ProfileEmailTaken
 from utils.currency import get_currency_list, convert_currency, format_currency, get_currency_display_name
 from utils.tracker_balances import (
-    account_value_rows_match,
     apply_account_value_edits,
+    reuse_account_value_editor_snapshot,
     custom_group_members,
     custom_group_name_error,
     normalize_custom_groups,
@@ -583,17 +583,18 @@ with tabs[2]:
         account_data = account_data.reset_index(drop=True)
         editor_base = st.session_state.get("account_values_editor_base")
         saved_values = st.session_state.get("account_values_saved")
-        if (
-            editor_base is None
-            or saved_values is None
-            or not account_value_rows_match(editor_base, account_data)
+        editor_key = (
+            f"account_values_editor_{int(st.session_state.get('account_values_editor_gen', 0))}"
+        )
+        if not reuse_account_value_editor_snapshot(
+            editor_base,
+            saved_values,
+            account_data,
+            editor_mounted=editor_key in st.session_state,
         ):
             st.session_state.account_values_editor_base = account_data.copy()
             st.session_state.account_values_saved = account_data.copy()
             editor_base = st.session_state.account_values_editor_base
-        editor_key = (
-            f"account_values_editor_{int(st.session_state.get('account_values_editor_gen', 0))}"
-        )
         # Keep the editor input stable after value-only saves. Reloading the
         # dataframe changes this Streamlit version's widget id and drops the
         # next cell the user has already started typing.

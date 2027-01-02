@@ -7,7 +7,12 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from utils.tracker_balances import account_value_rows_match, apply_account_value_edits
+from utils.db import SupabaseHandler
+from utils.tracker_balances import (
+    account_value_rows_match,
+    apply_account_value_edits,
+    reuse_account_value_editor_snapshot,
+)
 
 TRACKER = Path(__file__).resolve().parents[1] / "src" / "pages" / "networth_tracker.py"
 
@@ -108,13 +113,65 @@ def test_apply_account_value_edits_rejects_invalid_value():
     db.update_account_value.assert_not_called()
 
 
-def test_account_value_rows_match_ignores_balance_changes():
+def test_account_value_rows_match_ignores_balance_changes_and_row_order():
     original = _source_frame()
     updated = original.copy()
     updated.loc[0, "value"] = 1234.56
+    reordered = original.iloc[::-1].reset_index(drop=True)
 
     assert account_value_rows_match(original, updated)
+    assert account_value_rows_match(original, reordered)
     assert not account_value_rows_match(original, original.iloc[:1])
+
+
+def test_editor_snapshot_refreshes_from_database_after_unmount():
+    base = _source_frame()
+    saved = base.copy()
+    saved.loc[0, "value"] = 1234.56
+    fresh = saved.copy()
+
+    assert reuse_account_value_editor_snapshot(
+        base, saved, fresh, editor_mounted=True
+    )
+    assert not reuse_account_value_editor_snapshot(
+        base, saved, fresh, editor_mounted=False
+    )
+
+
+def test_load_account_data_sorts_same_date_rows(fake_supabase, mocker):
+    mocker.patch.object(SupabaseHandler, "__init__", lambda self: None)
+    handler = SupabaseHandler()
+    handler.supabase = fake_supabase
+    fake_supabase.set_table(
+        "account_values",
+        [
+            {
+                "account_id": "acc-wallet",
+                "date": "2026-12-15",
+                "value": 1100,
+                "accounts": {
+                    "id": "acc-wallet",
+                    "name": "Wallet",
+                    "categories": {"id": "cat-cash", "name": "Cash"},
+                },
+            },
+            {
+                "account_id": "acc-isa",
+                "date": "2026-12-15",
+                "value": 5200,
+                "accounts": {
+                    "id": "acc-isa",
+                    "name": "ISA",
+                    "categories": {"id": "cat-invest", "name": "Investments"},
+                },
+            },
+        ],
+    )
+
+    loaded = handler.load_account_data("user-a")
+
+    assert list(loaded["account_name"]) == ["ISA", "Wallet"]
+    assert list(loaded["date"].astype(str)) == ["2026-12-15", "2026-12-15"]
 
 
 def test_account_values_editor_saves_in_callback_without_extra_rerun():

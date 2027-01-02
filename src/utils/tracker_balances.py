@@ -110,15 +110,33 @@ def _account_value_date(value) -> str:
 
 
 def account_value_rows_match(left: pd.DataFrame, right: pd.DataFrame) -> bool:
-    """True when two account-value tables have the same rows, ignoring balances."""
+    """True when two account-value tables have the same rows, ignoring balances and order."""
     columns = ["date", "account_name", "category_name"]
     if left is None or right is None or len(left) != len(right):
         return False
     if any(column not in left.columns or column not in right.columns for column in columns):
         return False
-    left_keys = left.loc[:, columns].astype(str).reset_index(drop=True)
-    right_keys = right.loc[:, columns].astype(str).reset_index(drop=True)
+    left_keys = left.loc[:, columns].astype(str).sort_values(columns).reset_index(drop=True)
+    right_keys = right.loc[:, columns].astype(str).sort_values(columns).reset_index(drop=True)
     return left_keys.equals(right_keys)
+
+
+def reuse_account_value_editor_snapshot(
+    base: pd.DataFrame | None,
+    saved: pd.DataFrame | None,
+    fresh: pd.DataFrame,
+    *,
+    editor_mounted: bool,
+) -> bool:
+    """Keep the editor dataframe only while the widget is still mounted.
+
+    Value-only saves must not replace the dataframe, or Streamlit 1.45 remounts
+    the table. After the editor unmounts, the snapshot is stale and the next
+    mount should load the saved balances from the database.
+    """
+    if base is None or saved is None or not editor_mounted:
+        return False
+    return account_value_rows_match(base, fresh)
 
 
 def apply_account_value_edits(
