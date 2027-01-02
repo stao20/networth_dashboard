@@ -8,7 +8,13 @@ from config import Config
 from utils.auth import current_session, display_name, signed_out_message
 from utils.db import ProfileEmailTaken
 from utils.currency import get_currency_list, convert_currency, format_currency, get_currency_display_name
-from utils.tracker_balances import custom_group_members, custom_group_name_error, normalize_custom_groups
+from utils.tracker_balances import (
+    account_value_rows_match,
+    apply_account_value_edits,
+    custom_group_members,
+    custom_group_name_error,
+    normalize_custom_groups,
+)
 
 db_handler = Config.DB_HANDLER
 
@@ -440,6 +446,46 @@ with tabs[1]:
                     load_user_data(user_id)
                     st.success(f"Account '{account_to_edit}' deleted!")
 
+def _reset_account_values_editor() -> None:
+    """Drop the stable editor snapshot after rows are added or removed."""
+    st.session_state.pop("account_values_editor_base", None)
+    st.session_state.pop("account_values_saved", None)
+    st.session_state["account_values_editor_gen"] = (
+        int(st.session_state.get("account_values_editor_gen", 0)) + 1
+    )
+
+
+def _persist_account_value_editor_changes(user_id: str) -> None:
+    """Save committed table edits before the script reruns."""
+    saved = st.session_state.get("account_values_saved")
+    editor_key = (
+        f"account_values_editor_{int(st.session_state.get('account_values_editor_gen', 0))}"
+    )
+    editor_state = st.session_state.get(editor_key) or {}
+    edited_rows = editor_state.get("edited_rows") or {}
+    if saved is None or not edited_rows:
+        return
+    try:
+        updated = apply_account_value_edits(
+            saved,
+            edited_rows,
+            user_id=user_id,
+            db_handler=db_handler,
+        )
+        if updated:
+            for row_pos, changes in edited_rows.items():
+                if isinstance(changes, dict) and "value" in changes:
+                    saved.iat[
+                        int(row_pos), saved.columns.get_loc("value")
+                    ] = float(changes["value"])
+            st.session_state.account_values_saved = saved
+            st.session_state["account_values_save_msg"] = (
+                "Updated the database with changes."
+            )
+    except Exception as e:
+        st.session_state["account_values_save_error"] = str(e)
+
+
 # Account Values Tab
 with tabs[2]:
     st.subheader("Add/Update Account Values")
@@ -505,6 +551,7 @@ with tabs[2]:
                 
                 db_handler.save_account_value(selected_account["id"], date.strftime("%Y-%m-%d"), final_value, user_id)
                 st.success(f"Account {account} value for {date} saved successfully!")
+                _reset_account_values_editor()
                 # Refresh the page to show the new data
                 st.rerun()
             except Exception as e:
@@ -519,18 +566,39 @@ with tabs[2]:
         submit_delete = st.form_submit_button("Remove All Entries for Date")
         if submit_delete:
             db_handler.delete_entries_by_date(delete_date.strftime("%Y-%m-%d"), user_id)
+            _reset_account_values_editor()
             st.success(f"All entries for {delete_date} have been removed.")
     
     st.divider()
     
     # Account Value Records
     st.subheader("Account Value Records")
+    if save_msg := st.session_state.pop("account_values_save_msg", None):
+        st.success(save_msg)
+    if save_error := st.session_state.pop("account_values_save_error", None):
+        st.error(f"Error updating values: {save_error}")
     account_data = db_handler.load_account_data(user_id)
     
     if not account_data.empty:
-        # "fixed" = only rows from the DB (dynamic adds blank rows and looks like extra records)
-        edited_df = st.data_editor(
-            account_data,
+        account_data = account_data.reset_index(drop=True)
+        editor_base = st.session_state.get("account_values_editor_base")
+        saved_values = st.session_state.get("account_values_saved")
+        if (
+            editor_base is None
+            or saved_values is None
+            or not account_value_rows_match(editor_base, account_data)
+        ):
+            st.session_state.account_values_editor_base = account_data.copy()
+            st.session_state.account_values_saved = account_data.copy()
+            editor_base = st.session_state.account_values_editor_base
+        editor_key = (
+            f"account_values_editor_{int(st.session_state.get('account_values_editor_gen', 0))}"
+        )
+        # Keep the editor input stable after value-only saves. Reloading the
+        # dataframe changes this Streamlit version's widget id and drops the
+        # next cell the user has already started typing.
+        st.data_editor(
+            editor_base,
             num_rows="fixed",
             column_config={
                 "value": st.column_config.NumberColumn(
@@ -557,27 +625,10 @@ with tabs[2]:
             },
             disabled=["date", "account_name", "category_name"],
             hide_index=True,
-            key="account_values_editor"  # Add a unique key
+            key=editor_key,
+            on_change=_persist_account_value_editor_changes,
+            kwargs={"user_id": user_id},
         )
-        
-        # Check for changes and update the database
-        if not edited_df.equals(account_data):
-            try:
-                for index, row in edited_df.iterrows():
-                    if row["value"] != account_data.loc[index, "value"]:
-                        # Format the value before updating
-                        formatted_value = float(row["value"])
-                        db_handler.update_account_value(
-                            account_name=row["account_name"],
-                            date=row["date"].strftime("%Y-%m-%d"),
-                            value=formatted_value,
-                            user_id=user_id,
-                        )
-                st.success("Updated the database with changes.")
-                # Refresh the data
-                st.rerun()
-            except Exception as e:
-                st.error(f"Error updating values: {str(e)}")
     else:
         st.info("No account data to display. Add some records!")
 

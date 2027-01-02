@@ -103,6 +103,59 @@ def normalize_custom_groups(groups: list[dict], accounts: list[dict]) -> list[di
     return normalized
 
 
+def _account_value_date(value) -> str:
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%d")
+    return str(value)
+
+
+def account_value_rows_match(left: pd.DataFrame, right: pd.DataFrame) -> bool:
+    """True when two account-value tables have the same rows, ignoring balances."""
+    columns = ["date", "account_name", "category_name"]
+    if left is None or right is None or len(left) != len(right):
+        return False
+    if any(column not in left.columns or column not in right.columns for column in columns):
+        return False
+    left_keys = left.loc[:, columns].astype(str).reset_index(drop=True)
+    right_keys = right.loc[:, columns].astype(str).reset_index(drop=True)
+    return left_keys.equals(right_keys)
+
+
+def apply_account_value_edits(
+    source: pd.DataFrame,
+    edited_rows: dict,
+    *,
+    user_id: str,
+    db_handler,
+) -> int:
+    """Write edited Account Value Records cells, keyed by row position.
+
+    ``edited_rows`` is the data editor mapping of row position to changed
+    columns. Only ``value`` changes are saved. Returns the number of rows
+    written.
+    """
+    updated = 0
+    for row_pos, changes in (edited_rows or {}).items():
+        if not isinstance(changes, dict) or "value" not in changes:
+            continue
+        try:
+            new_value = float(changes["value"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid account value") from exc
+        row = source.iloc[int(row_pos)]
+        old_value = float(row["value"])
+        if round(new_value, 2) == round(old_value, 2):
+            continue
+        db_handler.update_account_value(
+            account_name=row["account_name"],
+            date=_account_value_date(row["date"]),
+            value=new_value,
+            user_id=user_id,
+        )
+        updated += 1
+    return updated
+
+
 def custom_group_members(
     groups: list[dict],
     accounts: list[dict],
