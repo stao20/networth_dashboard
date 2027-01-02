@@ -445,7 +445,12 @@ class SupabaseHandler(DatabaseHandler):
             df["value"] = pd.to_numeric(df["value"])
             # One row per (account, date); nested embeds can occasionally duplicate rows
             df = df.drop_duplicates(subset=["account_id", "date"], keep="last")
-            return df.drop(columns=["account_id"])
+            df = df.sort_values(
+                ["date", "account_name", "category_name"],
+                ascending=[False, True, True],
+                kind="mergesort",
+            )
+            return df.drop(columns=["account_id"]).reset_index(drop=True)
         except Exception as e:
             logging.error(f"Error in load_account_data: {str(e)}")
             return pd.DataFrame()
